@@ -34,5 +34,5 @@ django-simple-history==3.7.0
 whitenoise==6.7.0
 
 # Utilities
-Pillow==10.3.0
+Pillow==11.2.1
 python-dateutil==2.9.0
