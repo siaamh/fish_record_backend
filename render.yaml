@@ -1,0 +1,155 @@
+services:
+  # ------------------------------------------------------------------
+  # Web (Django + Gunicorn)
+  # ------------------------------------------------------------------
+  - type: web
+    name: fish-record-web
+    region: singapore
+    runtime: docker
+    dockerfilePath: ./docker/Dockerfile.prod
+    dockerContext: .
+    envVars:
+      - key: DJANGO_SETTINGS_MODULE
+        value: fish_record.settings.prod
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DEBUG
+        value: "False"
+      - key: ALLOWED_HOSTS
+        value: fish-record-web.onrender.com
+      - key: CORS_ALLOWED_ORIGINS
+        value: https://fish-record-web.onrender.com
+      - key: CSRF_TRUSTED_ORIGINS
+        value: https://fish-record-web.onrender.com
+      - key: DB_NAME
+        fromDatabase:
+          name: fish-record-db
+          property: database
+      - key: DB_USER
+        fromDatabase:
+          name: fish-record-db
+          property: user
+      - key: DB_PASSWORD
+        fromDatabase:
+          name: fish-record-db
+          property: password
+      - key: DB_HOST
+        fromDatabase:
+          name: fish-record-db
+          property: host
+      - key: DB_PORT
+        fromDatabase:
+          name: fish-record-db
+          property: port
+      - key: REDIS_URL
+        fromService:
+          name: fish-record-redis
+          type: redis
+          property: connectionString
+      - key: CONN_MAX_AGE
+        value: "60"
+      - key: SUBSCRIPTION_GRACE_PERIOD_DAYS
+        value: "7"
+
+  # ------------------------------------------------------------------
+  # Celery Worker
+  # ------------------------------------------------------------------
+  - type: worker
+    name: fish-record-worker
+    region: singapore
+    runtime: docker
+    dockerfilePath: ./docker/Dockerfile.prod
+    dockerContext: .
+    dockerCommand: celery -A fish_record worker -l info --concurrency 4
+    envVars:
+      - key: DJANGO_SETTINGS_MODULE
+        value: fish_record.settings.prod
+      - key: SECRET_KEY
+        fromService:
+          name: fish-record-web
+          type: web
+          envVarKey: SECRET_KEY
+      - key: DEBUG
+        value: "False"
+      - key: DB_NAME
+        fromDatabase:
+          name: fish-record-db
+          property: database
+      - key: DB_USER
+        fromDatabase:
+          name: fish-record-db
+          property: user
+      - key: DB_PASSWORD
+        fromDatabase:
+          name: fish-record-db
+          property: password
+      - key: DB_HOST
+        fromDatabase:
+          name: fish-record-db
+          property: host
+      - key: DB_PORT
+        fromDatabase:
+          name: fish-record-db
+          property: port
+      - key: REDIS_URL
+        fromService:
+          name: fish-record-redis
+          type: redis
+          property: connectionString
+
+  # ------------------------------------------------------------------
+  # Celery Beat
+  # ------------------------------------------------------------------
+  - type: worker
+    name: fish-record-beat
+    region: singapore
+    runtime: docker
+    dockerfilePath: ./docker/Dockerfile.prod
+    dockerContext: .
+    dockerCommand: celery -A fish_record beat -l info --scheduler django_celery_beat.schedulers:DatabaseScheduler
+    envVars:
+      - key: DJANGO_SETTINGS_MODULE
+        value: fish_record.settings.prod
+      - key: SECRET_KEY
+        fromService:
+          name: fish-record-web
+          type: web
+          envVarKey: SECRET_KEY
+      - key: DEBUG
+        value: "False"
+      - key: DB_NAME
+        fromDatabase:
+          name: fish-record-db
+          property: database
+      - key: DB_USER
+        fromDatabase:
+          name: fish-record-db
+          property: user
+      - key: DB_PASSWORD
+        fromDatabase:
+          name: fish-record-db
+          property: password
+      - key: DB_HOST
+        fromDatabase:
+          name: fish-record-db
+          property: host
+      - key: DB_PORT
+        fromDatabase:
+          name: fish-record-db
+          property: port
+      - key: REDIS_URL
+        fromService:
+          name: fish-record-redis
+          type: redis
+          property: connectionString
+
+databases:
+  - name: fish-record-db
+    region: singapore
+    databaseName: fish_record
+    user: fish_record
+    plan: free
+
+  - name: fish-record-redis
+    region: singapore
+    plan: free
