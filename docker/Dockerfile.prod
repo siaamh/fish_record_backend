@@ -11,6 +11,9 @@ WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         libpq-dev \
+        libjpeg-dev \
+        zlib1g-dev \
+        libwebp-dev \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements/ requirements/
@@ -29,6 +32,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libpq5 \
         gettext \
         postgresql-client \
+        libjpeg62-turbo \
+        zlib1g \
+        libwebp7 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /install /usr/local
