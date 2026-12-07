@@ -1,0 +1,82 @@
+x-app-common: &app-common
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+    args:
+      REQUIREMENTS_FILE: dev.txt
+  env_file:
+    - .env
+  volumes:
+    - .:/app
+    - staticfiles_volume:/app/staticfiles  # Named volume to avoid Windows mount timestamp issues
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_started
+
+services:
+  # ------------------------------------------------------------------
+  # PostgreSQL 16
+  # ------------------------------------------------------------------
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_NAME:-fish_record}
+      POSTGRES_USER: ${DB_USER:-fish_record}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-fish_record}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ------------------------------------------------------------------
+  # Redis 7
+  # ------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+
+  # ------------------------------------------------------------------
+  # Django web server (dev: runserver; override CMD in prod)
+  # ------------------------------------------------------------------
+  web:
+    <<: *app-common
+    command: python manage.py runserver 0.0.0.0:8000
+    environment:
+      DJANGO_SETTINGS_MODULE: fish_record.settings.dev
+    ports:
+      - "8000:8000"
+
+  # ------------------------------------------------------------------
+  # Celery worker
+  # ------------------------------------------------------------------
+  celery_worker:
+    <<: *app-common
+    command: celery -A fish_record worker -l info --concurrency 4
+    environment:
+      DJANGO_SETTINGS_MODULE: fish_record.settings.dev
+
+  # ------------------------------------------------------------------
+  # Celery beat (scheduler)
+  # ------------------------------------------------------------------
+  celery_beat:
+    <<: *app-common
+    command: celery -A fish_record beat -l info --scheduler django_celery_beat.schedulers:DatabaseScheduler
+    environment:
+      DJANGO_SETTINGS_MODULE: fish_record.settings.dev
+
+volumes:
+  postgres_data:
+  redis_data:
+  staticfiles_volume:  # Linux volume for staticfiles to avoid Windows mount permission issues
