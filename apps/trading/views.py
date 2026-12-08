@@ -312,12 +312,7 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
 
     @action(detail=False, methods=["post"], url_path="bulk-commission-override")
     def bulk_commission_override(self, request):
-        # Permission checked manually below
-        if not IsOwnerOrManager().has_permission(request, self):
-            return Response(
-                {"error": {"code": "permission_denied", "message": _("মালিক বা ম্যানেজার ভূমিকা প্রয়োজন।"), "fields": {}}},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+        
         """
         POST /api/v1/sales/bulk-commission-override/
 
