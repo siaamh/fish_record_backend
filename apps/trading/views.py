@@ -7,14 +7,18 @@ from rest_framework import filters, status
 from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.views import APIView
 from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
 
 from apps.core.mixins import TenantQuerysetMixin
 from apps.core.pagination import StandardPageNumberPagination
-from apps.core.permissions import IsOwnerOrManager
+from apps.core.permissions import IsOrganizationOwner, IsOwnerOrManager
+from apps.tenants.models import AdditionalCost, OrganizationConfig
 
 from .models import Party, Product, Sale, Transaction
 from .serializers import (
+    AdditionalCostSerializer,
+    OrganizationConfigSerializer,
     PartySerializer,
     ProductSerializer,
     SaleSerializer,
@@ -145,7 +149,7 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
     queryset = Sale.objects.all()  # required by TenantQuerysetMixin; filtered in get_queryset
     serializer_class = SaleSerializer
     pagination_class = StandardPageNumberPagination
-    http_method_names = ["get", "post", "head", "options"]
+    http_method_names = ["get", "post", "patch", "head", "options"]
 
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
@@ -180,10 +184,16 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
         if is_cancelled is not None:
             qs = qs.filter(is_cancelled=is_cancelled.lower() == "true")
 
+        shift = params.get("shift")
+        if shift:
+            qs = qs.filter(shift=shift)
+
         return qs
 
     def get_permissions(self):
         if self.action == "cancel":
+            return [IsOwnerOrManager()]
+        if self.action == "partial_update":
             return [IsOwnerOrManager()]
         return [IsAuthenticated()]
 
@@ -246,6 +256,11 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
             is_cancelled=False,
         ).select_related("buyer", "product").order_by("created_at")
 
+        # --- optional: filter by shift ---
+        shift = request.query_params.get("shift")
+        if shift:
+            sales = sales.filter(shift=shift)
+
         # --- optional: filter by specific sale IDs ---
         sale_ids_param = request.query_params.get("sale_ids")
         if sale_ids_param:
@@ -273,6 +288,7 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
 
         gross = sum((s.total for s in sales), Decimal("0"))
         commission = sum((s.commission for s in sales), Decimal("0"))
+        additional_costs = sum((s.additional_costs_total for s in sales), Decimal("0"))
         net = sum((s.net_to_seller for s in sales), Decimal("0"))
         qty = sum((s.quantity for s in sales), Decimal("0"))
 
@@ -283,10 +299,12 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
                 "phone": seller.phone,
             },
             "date": date,
+            "shift": shift or "all",
             "sales": sale_data,
             "totals": {
                 "gross_total": str(gross),
                 "commission_total": str(commission),
+                "additional_costs_total": str(additional_costs),
                 "net_total": str(net),
                 "total_quantity_kg": str(qty),
             },
@@ -405,3 +423,73 @@ class TransactionViewSet(TenantQuerysetMixin, ModelViewSet):
             Party.objects.filter(pk=party.pk).update(credit=models.F("credit") + instance.amount)
         else:
             Party.objects.filter(pk=party.pk).update(debit=models.F("debit") - instance.amount)
+
+
+# ---------------------------------------------------------------------------
+# Organization Config — commission rate (owner only)
+# ---------------------------------------------------------------------------
+
+class OrganizationConfigView(APIView):
+    """
+    GET  /api/v1/config/   — retrieve commission rate
+    PATCH /api/v1/config/  — update commission rate (owner only)
+    """
+
+    def get_permissions(self):
+        if self.request.method == "PATCH":
+            return [IsOrganizationOwner()]
+        return [IsOwnerOrManager()]
+
+    def _get_or_create_config(self, organization):
+        config, _ = OrganizationConfig.objects.get_or_create(
+            organization=organization,
+            defaults={"commission_rate": 0},
+        )
+        return config
+
+    def get(self, request):
+        config = self._get_or_create_config(request.user.membership.organization)
+        return Response(OrganizationConfigSerializer(config).data)
+
+    def patch(self, request):
+        config = self._get_or_create_config(request.user.membership.organization)
+        serializer = OrganizationConfigSerializer(config, data=request.data, partial=True)
+        if serializer.is_valid():
+            serializer.save()
+            return Response(serializer.data)
+        return Response(
+            {"error": {"code": "validation_error", "message": "Invalid data.", "fields": serializer.errors}},
+            status=status.HTTP_400_BAD_REQUEST,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Additional Costs (owner/manager)
+# ---------------------------------------------------------------------------
+
+class AdditionalCostViewSet(TenantQuerysetMixin, ModelViewSet):
+    """
+    GET    /api/v1/costs/        — list all additional costs
+    POST   /api/v1/costs/        — create a cost
+    GET    /api/v1/costs/{id}/   — retrieve
+    PATCH  /api/v1/costs/{id}/   — update
+    DELETE /api/v1/costs/{id}/   — delete
+    """
+
+    queryset = AdditionalCost.objects.all()
+    serializer_class = AdditionalCostSerializer
+    tenant_field = "organization"
+    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
+
+    def get_permissions(self):
+        if self.action in ("create", "partial_update", "destroy"):
+            return [IsOwnerOrManager()]
+        return [IsAuthenticated()]
+
+    def get_queryset(self):
+        if getattr(self, "swagger_fake_view", False):
+            return AdditionalCost.objects.none()
+        return super().get_queryset()
+
+    def perform_create(self, serializer):
+        serializer.save(organization=self.request.user.membership.organization)

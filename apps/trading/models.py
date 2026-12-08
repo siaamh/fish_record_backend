@@ -79,8 +79,13 @@ class Product(TimeStampedModel):
 class Sale(TimeStampedModel):
     """
     A single commission sale.
-    total, commission, net_to_seller are computed on save.
+    total, commission, additional_costs_total, net_to_seller are computed on save.
     """
+
+    class Shift(models.TextChoices):
+        MORNING = "morning", _("সকাল")
+        EVENING = "evening", _("বিকাল")
+        NIGHT = "night", _("রাত")
 
     organization = models.ForeignKey(
         "tenants.Organization",
@@ -115,10 +120,16 @@ class Sale(TimeStampedModel):
         blank=True,
     )
     sale_date = models.DateField(_("বিক্রির তারিখ"), db_index=True, default=timezone.localdate)
+    shift = models.CharField(
+        _("শিফট"), max_length=10, choices=Shift.choices, blank=True, db_index=True
+    )
     quantity = models.DecimalField(_("পরিমাণ (কেজি)"), max_digits=10, decimal_places=3)
     price_per_kg = models.DecimalField(_("প্রতি কেজি মূল্য"), max_digits=10, decimal_places=2)
     total = models.DecimalField(_("মোট"), max_digits=14, decimal_places=2, default=0)
     commission = models.DecimalField(_("কমিশন"), max_digits=14, decimal_places=2, default=0)
+    additional_costs_total = models.DecimalField(
+        _("অতিরিক্ত খরচ মোট"), max_digits=14, decimal_places=2, default=0
+    )
     net_to_seller = models.DecimalField(_("বিক্রেতার নিট"), max_digits=14, decimal_places=2, default=0)
     is_cancelled = models.BooleanField(_("বাতিল"), default=False, db_index=True)
     cancelled_at = models.DateTimeField(_("বাতিলের সময়"), null=True, blank=True)
@@ -144,43 +155,99 @@ class Sale(TimeStampedModel):
         except Exception:
             return Decimal("0")
 
+    def _get_additional_costs_total(self) -> Decimal:
+        """Sum all active additional costs for this organization."""
+        try:
+            from apps.tenants.models import AdditionalCost
+            costs = AdditionalCost.objects.filter(
+                organization=self.organization, is_active=True
+            )
+            total = Decimal("0")
+            for cost in costs:
+                if cost.cost_type == AdditionalCost.CostType.PERCENTAGE:
+                    total += (self.total * cost.amount / Decimal("100")).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                else:
+                    total += cost.amount
+            return total
+        except Exception:
+            return Decimal("0")
+
     def compute_financials(self) -> None:
         self.total = (self.quantity * self.price_per_kg).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         rate = self._get_commission_rate()
         self.commission = (self.total * rate / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        self.net_to_seller = self.total - self.commission
+        self.additional_costs_total = self._get_additional_costs_total()
+        self.net_to_seller = self.total - self.commission - self.additional_costs_total
 
     @transaction.atomic
     def save(self, *args, **kwargs):
-        self.compute_financials()
-        is_new = self.pk is None
-        super().save(*args, **kwargs)
-        if is_new:
-            if self.seller_id:
-                Party.objects.filter(pk=self.seller_id).update(credit=models.F("credit") + self.net_to_seller)
-            if self.buyer_id:
-                Party.objects.filter(pk=self.buyer_id).update(debit=models.F("debit") + self.total)
-            product_name = self.product.name if self.product_id else "—"
-            if self.seller_id:
-                Transaction.objects.create(
-                    organization=self.organization,
-                    party_id=self.seller_id,
-                    entry_type=Transaction.EntryType.SALE,
-                    amount=self.net_to_seller,
-                    date=self.sale_date,
-                    description=f"{product_name} — {self.quantity} kg",
-                    sale=self,
-                )
-            if self.buyer_id:
-                Transaction.objects.create(
-                    organization=self.organization,
-                    party_id=self.buyer_id,
-                    entry_type=Transaction.EntryType.SALE,
-                    amount=self.total,
-                    date=self.sale_date,
-                    description=f"{product_name} — {self.quantity} kg",
-                    sale=self,
-                )
+        # Only recompute financials on full saves, not update_fields (cancel)
+        if not kwargs.get("update_fields"):
+            old_net = Decimal("0")
+            old_total = Decimal("0")
+            is_new = self.pk is None
+            if not is_new:
+                try:
+                    old = Sale.objects.get(pk=self.pk)
+                    old_net = old.net_to_seller
+                    old_total = old.total
+                except Sale.DoesNotExist:
+                    is_new = True
+            self.compute_financials()
+            super().save(*args, **kwargs)
+            if is_new:
+                # New sale — add balances
+                if self.seller_id:
+                    Party.objects.filter(pk=self.seller_id).update(credit=models.F("credit") + self.net_to_seller)
+                if self.buyer_id:
+                    Party.objects.filter(pk=self.buyer_id).update(debit=models.F("debit") + self.total)
+                product_name = self.product.name if self.product_id else "—"
+                if self.seller_id:
+                    Transaction.objects.create(
+                        organization=self.organization,
+                        party_id=self.seller_id,
+                        entry_type=Transaction.EntryType.SALE,
+                        amount=self.net_to_seller,
+                        date=self.sale_date,
+                        description=f"{product_name} — {self.quantity} kg",
+                        sale=self,
+                    )
+                if self.buyer_id:
+                    Transaction.objects.create(
+                        organization=self.organization,
+                        party_id=self.buyer_id,
+                        entry_type=Transaction.EntryType.SALE,
+                        amount=self.total,
+                        date=self.sale_date,
+                        description=f"{product_name} — {self.quantity} kg",
+                        sale=self,
+                    )
+            else:
+                # Edited sale — adjust balance diff
+                net_diff = self.net_to_seller - old_net
+                total_diff = self.total - old_total
+                if self.seller_id and net_diff:
+                    Party.objects.filter(pk=self.seller_id).update(credit=models.F("credit") + net_diff)
+                if self.buyer_id and total_diff:
+                    Party.objects.filter(pk=self.buyer_id).update(debit=models.F("debit") + total_diff)
+                # Update existing transaction entries
+                product_name = self.product.name if self.product_id else "—"
+                if self.seller_id:
+                    Transaction.objects.filter(sale=self, party_id=self.seller_id, entry_type=Transaction.EntryType.SALE).update(
+                        amount=self.net_to_seller,
+                        date=self.sale_date,
+                        description=f"{product_name} — {self.quantity} kg",
+                    )
+                if self.buyer_id:
+                    Transaction.objects.filter(sale=self, party_id=self.buyer_id, entry_type=Transaction.EntryType.SALE).update(
+                        amount=self.total,
+                        date=self.sale_date,
+                        description=f"{product_name} — {self.quantity} kg",
+                    )
+        else:
+            super().save(*args, **kwargs)
 
     @transaction.atomic
     def cancel(self, cancelled_by=None) -> None:

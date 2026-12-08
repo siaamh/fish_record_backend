@@ -1,6 +1,7 @@
 """Trading serializers."""
 from rest_framework import serializers
 
+from apps.tenants.models import AdditionalCost, OrganizationConfig
 from .models import Party, Product, Sale, Transaction
 
 
@@ -61,10 +62,12 @@ class SaleSerializer(serializers.ModelSerializer):
             "product",
             "product_name",
             "sale_date",
+            "shift",
             "quantity",
             "price_per_kg",
             "total",
             "commission",
+            "additional_costs_total",
             "net_to_seller",
             "is_cancelled",
             "cancelled_at",
@@ -75,6 +78,7 @@ class SaleSerializer(serializers.ModelSerializer):
             "id",
             "total",
             "commission",
+            "additional_costs_total",
             "net_to_seller",
             "is_cancelled",
             "cancelled_at",
@@ -82,12 +86,11 @@ class SaleSerializer(serializers.ModelSerializer):
             "created_at",
         ]
         extra_kwargs = {
-            # Make FK fields optional — name fields are the fallback
             "seller": {"required": False},
             "buyer": {"required": False},
             "product": {"required": False},
-            # Default to today if not provided
             "sale_date": {"required": False},
+            "shift": {"required": False},
         }
 
     # ------------------------------------------------------------------
@@ -188,10 +191,12 @@ class SellerPrintoutSaleSerializer(serializers.ModelSerializer):
             "id",
             "buyer_name",
             "product_name",
+            "shift",
             "quantity",
             "price_per_kg",
             "total",
             "commission",
+            "additional_costs_total",
             "net_to_seller",
         ]
 
@@ -289,3 +294,25 @@ class TransactionCreateSerializer(serializers.ModelSerializer):
         if value == Transaction.EntryType.SALE:
             raise serializers.ValidationError("বিক্রয় এন্ট্রি সরাসরি তৈরি করা যাবে না।")
         return value
+
+
+# ---------------------------------------------------------------------------
+# Additional Costs
+# ---------------------------------------------------------------------------
+
+class AdditionalCostSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = AdditionalCost
+        fields = ["id", "name", "cost_type", "amount", "is_active", "created_at"]
+        read_only_fields = ["id", "created_at"]
+
+
+# ---------------------------------------------------------------------------
+# Organization Config (commission rate)
+# ---------------------------------------------------------------------------
+
+class OrganizationConfigSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = OrganizationConfig
+        fields = ["id", "commission_rate", "updated_at"]
+        read_only_fields = ["id", "updated_at"]

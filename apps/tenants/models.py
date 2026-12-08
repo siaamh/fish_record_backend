@@ -50,6 +50,42 @@ class OrganizationConfig(TimeStampedModel):
         return f"{self.organization.name} — {self.commission_rate}%"
 
 
+class AdditionalCost(TimeStampedModel):
+    """
+    A named cost deducted from net_to_seller alongside commission.
+    e.g. 'বাজার ফি' (flat) or 'ব্যাংক চার্জ' (percentage of total)
+    """
+
+    class CostType(models.TextChoices):
+        FLAT = "flat", _("নির্দিষ্ট পরিমাণ")
+        PERCENTAGE = "percentage", _("শতকরা হার")
+
+    organization = models.ForeignKey(
+        Organization,
+        on_delete=models.CASCADE,
+        related_name="additional_costs",
+        verbose_name=_("প্রতিষ্ঠান"),
+    )
+    name = models.CharField(_("নাম"), max_length=255)
+    cost_type = models.CharField(_("ধরন"), max_length=20, choices=CostType.choices, default=CostType.FLAT)
+    amount = models.DecimalField(
+        _("পরিমাণ"),
+        max_digits=10,
+        decimal_places=2,
+        validators=[MinValueValidator(0)],
+    )
+    is_active = models.BooleanField(_("সক্রিয়"), default=True)
+
+    class Meta:
+        verbose_name = _("অতিরিক্ত খরচ")
+        verbose_name_plural = _("অতিরিক্ত খরচসমূহ")
+        ordering = ["name"]
+
+    def __str__(self) -> str:
+        unit = "%" if self.cost_type == self.CostType.PERCENTAGE else "৳"
+        return f"{self.name} ({self.amount}{unit})"
+
+
 class Membership(TimeStampedModel):
     """Links a User to an Organization with a role."""
 
