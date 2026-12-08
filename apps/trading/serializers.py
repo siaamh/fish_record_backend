@@ -2,7 +2,7 @@
 from rest_framework import serializers
 
 from apps.tenants.models import AdditionalCost, OrganizationConfig
-from .models import Party, Product, Sale, Transaction
+from .models import Party, Product, Sale, ShiftCost, Transaction
 
 
 class PartySerializer(serializers.ModelSerializer):
@@ -318,3 +318,25 @@ class OrganizationConfigSerializer(serializers.ModelSerializer):
         model = OrganizationConfig
         fields = ["id", "commission_rate", "updated_at"]
         read_only_fields = ["id", "updated_at"]
+
+
+# ---------------------------------------------------------------------------
+# Shift Costs
+# ---------------------------------------------------------------------------
+
+class ShiftCostSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ShiftCost
+        fields = ["id", "date", "shift", "name", "amount", "created_by", "created_at"]
+        read_only_fields = ["id", "created_by", "created_at"]
+        extra_kwargs = {
+            "date": {"required": False},
+            "shift": {"required": False},
+        }
+
+
+class BulkShiftCostSerializer(serializers.Serializer):
+    """For POST /api/v1/sales/bulk-add-shift-costs/"""
+    date = serializers.DateField()
+    shift = serializers.CharField(max_length=100)
+    costs = ShiftCostSerializer(many=True)

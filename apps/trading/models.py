@@ -154,7 +154,7 @@ class Sale(TimeStampedModel):
             return Decimal("0")
 
     def _get_additional_costs_total(self) -> Decimal:
-        """Sum all active additional costs for this organization."""
+        """Sum all active org-level additional costs + shift costs for this sale."""
         try:
             from apps.tenants.models import AdditionalCost
             costs = AdditionalCost.objects.filter(
@@ -168,9 +168,33 @@ class Sale(TimeStampedModel):
                     )
                 else:
                     total += cost.amount
-            return total
         except Exception:
-            return Decimal("0")
+            total = Decimal("0")
+
+        # Add shift-level costs split across sales in the batch
+        try:
+            if self.sale_date and self.shift:
+                shift_costs = ShiftCost.objects.filter(
+                    organization=self.organization,
+                    date=self.sale_date,
+                    shift=self.shift,
+                )
+                shift_total = sum((sc.amount for sc in shift_costs), Decimal("0"))
+                if shift_total:
+                    sale_count = Sale.objects.filter(
+                        organization=self.organization,
+                        sale_date=self.sale_date,
+                        shift=self.shift,
+                        is_cancelled=False,
+                    ).count() or 1
+                    per_sale = (shift_total / Decimal(sale_count)).quantize(
+                        Decimal("0.01"), rounding=ROUND_HALF_UP
+                    )
+                    total += per_sale
+        except Exception:
+            pass
+
+        return total
 
     def compute_financials(self) -> None:
         self.total = (self.quantity * self.price_per_kg).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
@@ -280,6 +304,42 @@ class Sale(TimeStampedModel):
                 description=f"বিক্রয় বাতিল #{self.pk}",
                 sale=self,
             )
+
+
+class ShiftCost(TimeStampedModel):
+    """
+    A named additional cost applied to a specific date + shift batch.
+    The total amount is split equally across all non-cancelled sales
+    in that batch and stored on each sale's additional_costs_total.
+
+    Multiple ShiftCosts can exist for the same date+shift (e.g. labour + transport).
+    """
+
+    organization = models.ForeignKey(
+        "tenants.Organization",
+        on_delete=models.CASCADE,
+        related_name="shift_costs",
+        verbose_name=_("প্রতিষ্ঠান"),
+    )
+    date = models.DateField(_("তারিখ"), db_index=True)
+    shift = models.CharField(_("শিফট"), max_length=100, db_index=True)
+    name = models.CharField(_("খরচের নাম"), max_length=255)
+    amount = models.DecimalField(_("মোট পরিমাণ"), max_digits=14, decimal_places=2)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name="shift_costs_created",
+        verbose_name=_("তৈরিকারী"),
+    )
+
+    class Meta:
+        verbose_name = _("শিফট খরচ")
+        verbose_name_plural = _("শিফট খরচসমূহ")
+        ordering = ["-date", "shift", "name"]
+
+    def __str__(self) -> str:
+        return f"{self.name} — {self.date} {self.shift} ({self.amount})"
 
 
 class Transaction(TimeStampedModel):

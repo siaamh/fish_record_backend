@@ -15,14 +15,16 @@ from apps.core.pagination import StandardPageNumberPagination
 from apps.core.permissions import IsOrganizationOwner, IsOwnerOrManager
 from apps.tenants.models import AdditionalCost, OrganizationConfig
 
-from .models import Party, Product, Sale, Transaction
+from .models import Party, Product, Sale, ShiftCost, Transaction
 from .serializers import (
     AdditionalCostSerializer,
+    BulkShiftCostSerializer,
     OrganizationConfigSerializer,
     PartySerializer,
     ProductSerializer,
     SaleSerializer,
     SellerPrintoutSaleSerializer,
+    ShiftCostSerializer,
     TransactionSerializer,
     TransactionCreateSerializer,
 )
@@ -396,17 +398,32 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
             )
 
         # Update commission_override in bulk, then recompute each sale's financials
+        from decimal import ROUND_HALF_UP
+        sales_list = list(sales.select_related("organization__config", "product"))
         updated = []
-        for sale in sales.select_related("organization__config", "product"):
-            if use_rate:
-                # Compute flat override from % of this sale's total
-                from decimal import ROUND_HALF_UP
+
+        if use_rate:
+            # Percentage mode — each sale gets X% of its own total
+            for sale in sales_list:
                 sale_total = (sale.quantity * sale.price_per_kg).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 sale.commission_override = (sale_total * rate_value / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            else:
-                sale.commission_override = override  # flat or None (revert)
-            sale.compute_financials()
-            updated.append(sale)
+                sale.compute_financials()
+                updated.append(sale)
+        elif override is not None:
+            # Flat total mode — split 500 equally across all sales in the shift
+            per_sale = (override / Decimal(count)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            # Give any rounding remainder to the last sale
+            remainder = override - (per_sale * count)
+            for i, sale in enumerate(sales_list):
+                sale.commission_override = per_sale + (remainder if i == count - 1 else Decimal("0"))
+                sale.compute_financials()
+                updated.append(sale)
+        else:
+            # Revert to org rate
+            for sale in sales_list:
+                sale.commission_override = None
+                sale.compute_financials()
+                updated.append(sale)
 
         Sale.objects.bulk_update(
             updated,
@@ -436,6 +453,107 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
             "commission_override": str(override) if (override is not None and not use_rate) else None,
             "message": _("কমিশন সফলভাবে আপডেট হয়েছে।"),
         })
+
+    @action(detail=False, methods=["post"], url_path="bulk-add-shift-costs")
+    def bulk_add_shift_costs(self, request):
+        """
+        POST /api/v1/sales/bulk-add-shift-costs/
+
+        Add one or more named costs to a date+shift batch.
+        Each cost is split equally across all non-cancelled sales in that batch.
+
+        Body:
+        {
+          "date": "2026-12-10",
+          "shift": "সকাল",
+          "costs": [
+            {"name": "শ্রমিক মজুরি", "amount": "300.00"},
+            {"name": "পরিবহন",       "amount": "200.00"}
+          ]
+        }
+        """
+        organization = request.user.membership.organization
+
+        serializer = BulkShiftCostSerializer(data=request.data)
+        if not serializer.is_valid():
+            return Response(
+                {"error": {"code": "validation_error", "message": "Invalid data.", "fields": serializer.errors}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        date = serializer.validated_data["date"]
+        shift = serializer.validated_data["shift"]
+        costs_data = serializer.validated_data["costs"]
+
+        sales = Sale.objects.filter(
+            organization=organization,
+            sale_date=date,
+            shift=shift,
+            is_cancelled=False,
+        )
+        if not sales.exists():
+            return Response(
+                {"error": {"code": "not_found", "message": _("এই তারিখ ও শিফটে কোনো বিক্রয় পাওয়া যায়নি।"), "fields": {}}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Create ShiftCost entries
+        created_costs = []
+        for cost_data in costs_data:
+            sc = ShiftCost.objects.create(
+                organization=organization,
+                date=date,
+                shift=shift,
+                name=cost_data["name"],
+                amount=cost_data["amount"],
+                created_by=request.user,
+            )
+            created_costs.append(sc)
+
+        # Recompute financials for all sales in the batch
+        updated = []
+        for sale in sales.select_related("organization__config", "product"):
+            sale.compute_financials()
+            updated.append(sale)
+
+        Sale.objects.bulk_update(
+            updated,
+            ["additional_costs_total", "net_to_seller", "commission", "total"],
+        )
+
+        # Update transaction entries
+        for sale in updated:
+            if sale.seller_id:
+                Transaction.objects.filter(
+                    sale=sale, party_id=sale.seller_id,
+                    entry_type=Transaction.EntryType.SALE
+                ).update(amount=sale.net_to_seller)
+
+        return Response({
+            "date": str(date),
+            "shift": shift,
+            "sales_updated": len(updated),
+            "costs_added": ShiftCostSerializer(created_costs, many=True).data,
+        }, status=status.HTTP_201_CREATED)
+
+    @action(detail=False, methods=["get"], url_path="shift-costs")
+    def shift_costs(self, request):
+        """
+        GET /api/v1/sales/shift-costs/?date=YYYY-MM-DD&shift=সকাল
+
+        List all shift costs for a given date+shift.
+        """
+        date = request.query_params.get("date")
+        shift = request.query_params.get("shift")
+        organization = request.user.membership.organization
+
+        qs = ShiftCost.objects.filter(organization=organization)
+        if date:
+            qs = qs.filter(date=date)
+        if shift:
+            qs = qs.filter(shift=shift)
+
+        return Response(ShiftCostSerializer(qs, many=True).data)
 
     @action(detail=True, methods=["post"], url_path="cancel")
     def cancel(self, request, pk=None):

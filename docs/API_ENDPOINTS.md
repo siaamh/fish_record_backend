@@ -336,8 +336,12 @@ Response `200 OK`: Config object
 | `GET` | `/api/v1/sales/` | all | List sales |
 | `POST` | `/api/v1/sales/` | all | Create a sale |
 | `GET` | `/api/v1/sales/{id}/` | all | Retrieve a sale |
+| `PATCH` | `/api/v1/sales/{id}/` | owner, manager | Edit a sale |
 | `POST` | `/api/v1/sales/{id}/cancel/` | owner, manager | Cancel a sale |
 | `GET` | `/api/v1/sales/seller-printout/` | all | Seller daily printout |
+| `POST` | `/api/v1/sales/bulk-commission-override/` | all | Override commission for a date + shift |
+| `POST` | `/api/v1/sales/bulk-add-shift-costs/` | all | Add named costs to a date + shift batch |
+| `GET` | `/api/v1/sales/shift-costs/` | all | List shift costs for a date + shift |
 
 ### Query parameters — `GET /api/v1/sales/`
 
@@ -430,6 +434,119 @@ No request body required.
 Response `200 OK`: Updated Sale object with `is_cancelled: true`
 
 > Reversing the sale also reverses the balance effect on seller and buyer inside a DB transaction.
+
+---
+
+### POST `/api/v1/sales/bulk-commission-override/`
+
+Overwrites the commission on **all non-cancelled sales** for a given `date` + `shift` combination in one call.
+
+**Three modes:**
+
+**1. Flat amount** — deducts the total amount split equally across all sales in that shift:
+```json
+{
+  "date": "2026-12-10",
+  "shift": "সকাল",
+  "commission_override": "500.00"
+}
+```
+> If there are 3 sales, each gets `500 / 3 = 166.67` as commission (remainder goes to the last sale).
+
+**2. Percentage** — each sale's commission is computed as X% of its own total:
+```json
+{
+  "date": "2026-12-10",
+  "shift": "সকাল",
+  "commission_rate": "7.50"
+}
+```
+
+**3. Revert to org rate** — clears the override, auto-calculation resumes:
+```json
+{
+  "date": "2026-12-10",
+  "shift": "সকাল",
+  "commission_override": null
+}
+```
+
+> Send either `commission_override` (flat) **or** `commission_rate` (%), not both.  
+> `commission_rate` takes precedence if both are sent.
+
+Response `200 OK`:
+```json
+{
+  "updated_count": 3,
+  "date": "2026-12-10",
+  "shift": "সকাল",
+  "mode": "percentage",
+  "commission_rate": "7.50",
+  "commission_override": null,
+  "message": "কমিশন সফলভাবে আপডেট হয়েছে।"
+}
+```
+
+`mode` values: `flat`, `percentage`, `auto` (reverted to org rate)
+
+Error `404` if no sales found for that date + shift.
+
+---
+
+### POST `/api/v1/sales/bulk-add-shift-costs/`
+
+Add one or more named costs to a specific date + shift batch. Each cost's total amount is split equally across all non-cancelled sales in that batch. `additional_costs_total` and `net_to_seller` on each sale are recomputed automatically.
+
+Request:
+```json
+{
+  "date": "2026-12-10",
+  "shift": "সকাল",
+  "costs": [
+    {"name": "শ্রমিক মজুরি", "amount": "300.00"},
+    {"name": "পরিবহন",       "amount": "200.00"}
+  ]
+}
+```
+
+> If there are 5 sales in that shift, each sale gets `(300 + 200) / 5 = 100.00` added to `additional_costs_total`.  
+> You can call this endpoint multiple times — each call adds new costs on top of existing ones.
+
+Response `201 Created`:
+```json
+{
+  "date": "2026-12-10",
+  "shift": "সকাল",
+  "sales_updated": 5,
+  "costs_added": [
+    {"id": 1, "date": "2026-12-10", "shift": "সকাল", "name": "শ্রমিক মজুরি", "amount": "300.00", "created_by": 1, "created_at": "..."},
+    {"id": 2, "date": "2026-12-10", "shift": "সকাল", "name": "পরিবহন",       "amount": "200.00", "created_by": 1, "created_at": "..."}
+  ]
+}
+```
+
+Error `404` if no sales found for that date + shift.
+
+---
+
+### GET `/api/v1/sales/shift-costs/`
+
+List all shift costs for a given date + shift.
+
+**Query parameters:**
+
+| Param | Type | Description |
+|-------|------|-------------|
+| `date` | `YYYY-MM-DD` | Filter by date |
+| `shift` | string | Filter by shift name |
+
+Response `200 OK`:
+```json
+[
+  {"id": 1, "date": "2026-12-10", "shift": "সকাল", "name": "শ্রমিক মজুরি", "amount": "300.00", "created_by": 1, "created_at": "..."},
+  {"id": 2, "date": "2026-12-10", "shift": "সকাল", "name": "পরিবহন",       "amount": "200.00", "created_by": 1, "created_at": "..."}
+]
+```
 
 ---
 
