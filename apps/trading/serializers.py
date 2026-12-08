@@ -66,6 +66,7 @@ class SaleSerializer(serializers.ModelSerializer):
             "quantity",
             "price_per_kg",
             "total",
+            "commission_override",
             "commission",
             "additional_costs_total",
             "net_to_seller",
@@ -91,6 +92,7 @@ class SaleSerializer(serializers.ModelSerializer):
             "product": {"required": False},
             "sale_date": {"required": False},
             "shift": {"required": False},
+            "commission_override": {"required": False, "allow_null": True},
         }
 
     # ------------------------------------------------------------------

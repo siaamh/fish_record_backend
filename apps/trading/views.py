@@ -310,6 +310,133 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
             },
         })
 
+    @action(detail=False, methods=["post"], url_path="bulk-commission-override",
+            permission_classes=[IsOwnerOrManager])
+    def bulk_commission_override(self, request):
+        """
+        POST /api/v1/sales/bulk-commission-override/
+
+        Overwrite commission on every non-cancelled sale for a given date + shift.
+        Pass null to revert to org rate.
+
+        Body:
+          {
+            "date":               "YYYY-MM-DD",   required
+            "shift":              "সকাল",          required
+            "commission_override": "500.00",       flat amount  (one of these)
+            "commission_rate":     "7.50"          percentage % (one of these)
+          }
+
+        Send commission_override=null AND omit commission_rate to revert to org rate.
+        """
+        date = request.data.get("date")
+        shift = request.data.get("shift")
+        commission_value = request.data.get("commission_override", "__missing__")
+        commission_rate_value = request.data.get("commission_rate")  # optional %
+
+        errors = {}
+        if not date:
+            errors["date"] = _("এই ক্ষেত্রটি আবশ্যক।")
+        if not shift:
+            errors["shift"] = _("এই ক্ষেত্রটি আবশ্যক।")
+        if commission_value == "__missing__" and commission_rate_value is None:
+            errors["commission_override"] = _("commission_override অথবা commission_rate প্রয়োজন।")
+        if errors:
+            return Response(
+                {"error": {"code": "missing_params", "message": _("প্রয়োজনীয় ক্ষেত্র নেই।"), "fields": errors}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        from decimal import Decimal, InvalidOperation
+
+        # Parse flat override
+        override = None
+        use_rate = False
+        rate_value = None
+
+        if commission_rate_value is not None:
+            # Percentage mode — compute per-sale from rate
+            try:
+                rate_value = Decimal(str(commission_rate_value))
+                if not (0 <= rate_value <= 100):
+                    raise ValueError
+                use_rate = True
+            except (InvalidOperation, ValueError):
+                return Response(
+                    {"error": {"code": "invalid_params", "message": _("commission_rate অবশ্যই 0–100 এর মধ্যে হতে হবে।"), "fields": {}}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        elif commission_value is not None:
+            # Flat amount mode
+            try:
+                override = Decimal(str(commission_value)).quantize(Decimal("0.01"))
+                if override < 0:
+                    raise ValueError
+            except (InvalidOperation, ValueError):
+                return Response(
+                    {"error": {"code": "invalid_params", "message": _("commission_override অবশ্যই 0 বা তার বেশি সংখ্যা হতে হবে।"), "fields": {}}},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        # else: commission_value is None → revert to org rate (override stays None)
+
+        organization = request.user.membership.organization
+
+        sales = Sale.objects.filter(
+            organization=organization,
+            sale_date=date,
+            shift=shift,
+            is_cancelled=False,
+        )
+
+        count = sales.count()
+        if count == 0:
+            return Response(
+                {"error": {"code": "not_found", "message": _("এই তারিখ ও শিফটে কোনো বিক্রয় পাওয়া যায়নি।"), "fields": {}}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        # Update commission_override in bulk, then recompute each sale's financials
+        updated = []
+        for sale in sales.select_related("organization__config", "product"):
+            if use_rate:
+                # Compute flat override from % of this sale's total
+                from decimal import ROUND_HALF_UP
+                sale_total = (sale.quantity * sale.price_per_kg).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                sale.commission_override = (sale_total * rate_value / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            else:
+                sale.commission_override = override  # flat or None (revert)
+            sale.compute_financials()
+            updated.append(sale)
+
+        Sale.objects.bulk_update(
+            updated,
+            ["commission_override", "commission", "net_to_seller", "additional_costs_total", "total"],
+        )
+
+        # Sync transaction entries for updated sales
+        for sale in updated:
+            if sale.seller_id:
+                Sale.objects.filter(pk=sale.pk)  # already saved via bulk_update
+                from apps.trading.models import Transaction as Txn
+                Txn.objects.filter(
+                    sale=sale, party_id=sale.seller_id, entry_type=Txn.EntryType.SALE
+                ).update(amount=sale.net_to_seller)
+            if sale.buyer_id:
+                from apps.trading.models import Transaction as Txn
+                Txn.objects.filter(
+                    sale=sale, party_id=sale.buyer_id, entry_type=Txn.EntryType.SALE
+                ).update(amount=sale.total)
+
+        return Response({
+            "updated_count": count,
+            "date": date,
+            "shift": shift,
+            "mode": "percentage" if use_rate else ("flat" if override is not None else "auto"),
+            "commission_rate": str(rate_value) if use_rate else None,
+            "commission_override": str(override) if (override is not None and not use_rate) else None,
+            "message": _("কমিশন সফলভাবে আপডেট হয়েছে।"),
+        })
+
     @action(detail=True, methods=["post"], url_path="cancel")
     def cancel(self, request, pk=None):
         """POST /api/v1/sales/{id}/cancel/"""

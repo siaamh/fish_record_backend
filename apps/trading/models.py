@@ -82,11 +82,6 @@ class Sale(TimeStampedModel):
     total, commission, additional_costs_total, net_to_seller are computed on save.
     """
 
-    class Shift(models.TextChoices):
-        MORNING = "morning", _("সকাল")
-        EVENING = "evening", _("বিকাল")
-        NIGHT = "night", _("রাত")
-
     organization = models.ForeignKey(
         "tenants.Organization",
         on_delete=models.CASCADE,
@@ -120,12 +115,15 @@ class Sale(TimeStampedModel):
         blank=True,
     )
     sale_date = models.DateField(_("বিক্রির তারিখ"), db_index=True, default=timezone.localdate)
-    shift = models.CharField(
-        _("শিফট"), max_length=10, choices=Shift.choices, blank=True, db_index=True
-    )
+    shift = models.CharField(_("শিফট"), max_length=100, blank=True, db_index=True)
     quantity = models.DecimalField(_("পরিমাণ (কেজি)"), max_digits=10, decimal_places=3)
     price_per_kg = models.DecimalField(_("প্রতি কেজি মূল্য"), max_digits=10, decimal_places=2)
     total = models.DecimalField(_("মোট"), max_digits=14, decimal_places=2, default=0)
+    commission_override = models.DecimalField(
+        _("ম্যানুয়াল কমিশন"), max_digits=14, decimal_places=2,
+        null=True, blank=True,
+        help_text=_("সেট করলে org-এর হারের বদলে এই পরিমাণ ব্যবহার হবে।"),
+    )
     commission = models.DecimalField(_("কমিশন"), max_digits=14, decimal_places=2, default=0)
     additional_costs_total = models.DecimalField(
         _("অতিরিক্ত খরচ মোট"), max_digits=14, decimal_places=2, default=0
@@ -176,8 +174,12 @@ class Sale(TimeStampedModel):
 
     def compute_financials(self) -> None:
         self.total = (self.quantity * self.price_per_kg).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        rate = self._get_commission_rate()
-        self.commission = (self.total * rate / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if self.commission_override is not None:
+            # User-supplied commission — use as-is
+            self.commission = self.commission_override.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        else:
+            rate = self._get_commission_rate()
+            self.commission = (self.total * rate / Decimal("100")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         self.additional_costs_total = self._get_additional_costs_total()
         self.net_to_seller = self.total - self.commission - self.additional_costs_total
 
