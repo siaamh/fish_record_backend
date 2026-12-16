@@ -51,7 +51,8 @@ Every error response has this shape — build UI handling around `error.code`:
 ```
 
 Common codes: `validation_error`, `missing_params`, `not_found`,
-`no_active_account`, `already_cancelled`, `file_missing`.
+`no_active_account`, `already_cancelled`, `file_missing`,
+`subscription_required`, `plan_limit_exceeded`, `no_active_subscription`.
 
 HTTP status semantics: `400` validation, `401` unauthenticated, `403` wrong role,
 `404` missing resource, `402` subscription/plan limits (billing features).
@@ -80,16 +81,30 @@ immediately (user is logged in on register).
 {
   "access": "<jwt>",
   "refresh": "<jwt>",
-  "user": { "id": 1, "email": "owner@example.com", "full_name": "মালিক" }
+  "user": { "id": 1, "email": "owner@example.com", "full_name": "মালিক" },
+  "subscription": {
+    "status": "trialing",
+    "plan": null,
+    "plan_name": null,
+    "trial_ends_at": "2027-01-13T10:00:00Z",
+    "current_period_start": null,
+    "current_period_end": null,
+    "cancel_at_period_end": false,
+    "locked": false,
+    "days_remaining": 28
+  }
 }
 ```
+
+Registration also creates a **28-day free trial subscription** (backend-managed).
+`subscription.locked` is the client-side paywall flag — see §12.
 
 `400` with `fields.email` when the email is already registered.
 
 ### POST `/auth/login/` — public
 
 `{ "email": "...", "password": "..." }` → same response shape as register
-(`access`, `refresh`, `user`). Throttled ~10/min per IP — handle `429`.
+(`access`, `refresh`, `user`, `subscription`). Throttled ~10/min per IP — handle `429`.
 
 ### POST `/auth/refresh/` — public
 
@@ -436,3 +451,22 @@ one-off additions for a date + shift batch.
 6. Cache invalidation: after sale create/edit/cancel, bulk overrides, shift-cost
    additions, or payment recording, refresh affected party balances and
    transaction lists — balances change server-side.
+7. Subscription handling: intercept HTTP `402` globally — `subscription_required`
+   routes to the paywall, `plan_limit_exceeded` shows an upgrade prompt. Seed the
+   paywall decision from `subscription.locked` in the login/register response and
+   refetch `GET /billing/subscription/` after purchases. Full spec:
+   `docs/SUBSCRIPTION_APP_CHANGES.md`.
+
+## 12. Subscription & paywall
+
+Every organization runs on a subscription: a 28-day trial from registration,
+then full lock (feature endpoints — reads included — return `402`
+`subscription_required`) until the owner buys a package. Billing endpoints
+(`GET /billing/plans/`, `GET /billing/subscription/`,
+`POST /billing/checkout/`, `POST /billing/subscription/cancel/`) and auth stay
+reachable while locked. Purchases currently use a mock gateway: call the
+returned `payment_url` (POST `{"outcome": "success"}`) to complete a test
+purchase; the real gateway swap will not change this flow.
+
+Complete payloads, status semantics, and UX guidance live in
+**`docs/SUBSCRIPTION_APP_CHANGES.md`** — implement the paywall from that file.

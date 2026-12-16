@@ -1,4 +1,5 @@
 """Shared DRF permission classes."""
+
 from __future__ import annotations
 
 from datetime import timedelta
@@ -9,6 +10,8 @@ from django.utils.translation import gettext_lazy as _
 from rest_framework.permissions import BasePermission
 from rest_framework.request import Request
 from rest_framework.views import APIView
+
+from apps.core.exceptions import SubscriptionBlockedError
 
 
 class IsOrganizationOwner(BasePermission):
@@ -43,11 +46,18 @@ class HasActiveSubscription(BasePermission):
     """
     Gate access based on the organization's subscription status.
 
-    - active / trialing  → full access
-    - past_due           → read-only for SUBSCRIPTION_GRACE_PERIOD_DAYS
-    - cancelled / expired → write blocked (HTTP 402 via exception, but we
-                           return False here and let the exception handler
-                           emit 403; services raise 402 when needed)
+    Allowed states (full read/write access):
+      - trialing before trial_ends_at
+      - active within the paid period
+      - past_due within the grace window (lapsed paid subscription only)
+      - cancelled until current_period_end runs out
+
+    Everything else – an ended trial, an expired/cancelled subscription, or a
+    missing subscription row – raises SubscriptionBlockedError so the response
+    is HTTP 402 with code `subscription_required` instead of a plain 403.
+
+    Auth and billing endpoints never attach this permission, so a locked-out
+    owner can still log in, read plans, inspect the subscription and pay.
     """
 
     message = _("সক্রিয় সাবস্ক্রিপশন প্রয়োজন।")
@@ -60,29 +70,44 @@ class HasActiveSubscription(BasePermission):
         if membership is None:
             return False
 
-        org = membership.organization
-        subscription = getattr(org, "subscription", None)
-
+        organization = membership.organization
+        subscription = getattr(organization, "subscription", None)
         if subscription is None:
-            # No subscription at all – block everything
-            return False
+            raise SubscriptionBlockedError()
 
+        now = timezone.now()
         status = subscription.status
 
-        if status in ("active", "trialing"):
-            return True
+        if status == "active":
+            return self._within_period(subscription, now)
 
-        grace_days = getattr(settings, "SUBSCRIPTION_GRACE_PERIOD_DAYS", 7)
+        if status == "trialing":
+            if subscription.trial_ends_at and now < subscription.trial_ends_at:
+                return True
+            raise SubscriptionBlockedError()
 
         if status == "past_due":
-            # Read-only during grace period
-            if request.method in ("GET", "HEAD", "OPTIONS"):
-                return True
-            # Allow writes if still within grace window
+            grace_days = getattr(settings, "SUBSCRIPTION_GRACE_PERIOD_DAYS", 7)
             if subscription.current_period_end:
                 grace_end = subscription.current_period_end + timedelta(days=grace_days)
-                if timezone.now() <= grace_end:
+                if now < grace_end:
                     return True
-            return False
+            raise SubscriptionBlockedError()
 
-        return False  # cancelled / expired
+        if status == "cancelled":
+            if subscription.current_period_end and now < subscription.current_period_end:
+                return True
+            raise SubscriptionBlockedError()
+
+        raise SubscriptionBlockedError()  # expired / unknown
+
+    @staticmethod
+    def _within_period(subscription, now) -> bool:
+        """An active subscription whose period already ended still gets grace."""
+        if not subscription.current_period_end or now < subscription.current_period_end:
+            return True
+        grace_days = getattr(settings, "SUBSCRIPTION_GRACE_PERIOD_DAYS", 7)
+        grace_end = subscription.current_period_end + timedelta(days=grace_days)
+        if now < grace_end:
+            return True
+        raise SubscriptionBlockedError()

@@ -2,11 +2,12 @@
 Base settings shared by all environments.
 All secrets MUST come from environment variables – never hardcode them here.
 """
+
 import os
-from decimal import Decimal
 from pathlib import Path
 
 import environ
+from celery.schedules import crontab
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -21,6 +22,8 @@ env = environ.Env(
     CONN_MAX_AGE=(int, 60),
     REDIS_URL=(str, "redis://redis:6379/0"),
     SUBSCRIPTION_GRACE_PERIOD_DAYS=(int, 7),
+    TRIAL_DAYS=(int, 28),
+    BILLING_GATEWAY=(str, "mock"),
 )
 
 # Read .env only when the file is present (dev convenience).
@@ -131,7 +134,10 @@ AUTH_USER_MODEL = "accounts.User"
 # ---------------------------------------------------------------------------
 AUTH_PASSWORD_VALIDATORS = [
     {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
-    {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator", "OPTIONS": {"min_length": 8}},
+    {
+        "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
+        "OPTIONS": {"min_length": 8},
+    },
     {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
     {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
 ]
@@ -206,6 +212,18 @@ CELERY_TIMEZONE = TIME_ZONE
 CELERY_BEAT_SCHEDULER = "django_celery_beat.schedulers:DatabaseScheduler"
 CELERY_TASK_ALWAYS_EAGER = not bool(REDIS_URL)  # run tasks inline when no broker
 
+# Billing background jobs – the daily sweep is the authoritative state machine.
+CELERY_BEAT_SCHEDULE = {
+    "billing-scan-subscriptions": {
+        "task": "apps.billing.tasks.scan_subscriptions",
+        "schedule": crontab(hour=0, minute=5),
+    },
+    "billing-trial-reminders": {
+        "task": "apps.billing.tasks.send_trial_reminders",
+        "schedule": crontab(hour=9, minute=0),
+    },
+}
+
 # ---------------------------------------------------------------------------
 # Django REST Framework
 # ---------------------------------------------------------------------------
@@ -236,7 +254,7 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_RATES": {
         "anon": "100/hour",
         "user": "1000/hour",
-        "auth": "10/minute",   # applied to login endpoint
+        "auth": "10/minute",  # applied to login endpoint
         "webhook": "60/minute",
     },
 }
@@ -357,6 +375,11 @@ JAZZMIN_SETTINGS = {
         "auth.Group": "fas fa-users",
         "tenants.Organization": "fas fa-building",
         "tenants.Membership": "fas fa-id-badge",
+        "billing.SystemSetting": "fas fa-cogs",
+        "billing.Plan": "fas fa-tags",
+        "billing.Subscription": "fas fa-credit-card",
+        "billing.PaymentRecord": "fas fa-money-check-alt",
+        "billing.WebhookEvent": "fas fa-inbox",
         "trading.Seller": "fas fa-truck",
         "trading.Buyer": "fas fa-shopping-bag",
         "trading.Product": "fas fa-fish",
@@ -369,11 +392,15 @@ JAZZMIN_SETTINGS = {
     "order_with_respect_to": [
         "accounts",
         "tenants",
+        "billing.SystemSetting",
+        "billing.Plan",
+        "billing.Subscription",
+        "billing.PaymentRecord",
+        "billing.WebhookEvent",
         "trading.Seller",
         "trading.Buyer",
         "trading.Product",
         "trading.Sale",
-        "billing",
     ],
     "changeform_format": "horizontal_tabs",
 }

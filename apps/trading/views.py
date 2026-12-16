@@ -8,28 +8,27 @@ from rest_framework.decorators import action
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework.viewsets import ModelViewSet, ReadOnlyModelViewSet
+from rest_framework.viewsets import ModelViewSet
 
+from apps.billing.services import assert_sale_allowed
 from apps.core.mixins import TenantQuerysetMixin
 from apps.core.pagination import StandardPageNumberPagination
-from apps.core.permissions import IsOrganizationOwner, IsOwnerOrManager
+from apps.core.permissions import HasActiveSubscription, IsOrganizationOwner, IsOwnerOrManager
 from apps.tenants.models import AdditionalCost, OrganizationConfig
 
-from .models import Party, Product, Sale, SavedSlip, ShiftCost, Transaction
+from .models import Party, Sale, SavedSlip, ShiftCost, Transaction
 from .serializers import (
     AdditionalCostSerializer,
     BulkShiftCostSerializer,
     OrganizationConfigSerializer,
     PartySerializer,
-    ProductSerializer,
     SaleSerializer,
     SavedSlipSerializer,
     SellerPrintoutSaleSerializer,
     ShiftCostSerializer,
-    TransactionSerializer,
     TransactionCreateSerializer,
+    TransactionSerializer,
 )
-
 
 # ---------------------------------------------------------------------------
 # Parties
@@ -66,8 +65,8 @@ class PartyViewSet(TenantQuerysetMixin, ModelViewSet):
 
     def get_permissions(self):
         if self.action in ("create", "partial_update"):
-            return [IsOwnerOrManager()]
-        return [IsAuthenticated()]
+            return [IsAuthenticated(), HasActiveSubscription(), IsOwnerOrManager()]
+        return [IsAuthenticated(), HasActiveSubscription()]
 
     def perform_create(self, serializer):
         organization = self.request.user.membership.organization
@@ -194,11 +193,9 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
         return qs
 
     def get_permissions(self):
-        if self.action == "cancel":
-            return [IsOwnerOrManager()]
-        if self.action == "partial_update":
-            return [IsOwnerOrManager()]
-        return [IsAuthenticated()]
+        if self.action in ("cancel", "partial_update"):
+            return [IsAuthenticated(), HasActiveSubscription(), IsOwnerOrManager()]
+        return [IsAuthenticated(), HasActiveSubscription()]
 
     def get_serializer_context(self):
         ctx = super().get_serializer_context()
@@ -207,6 +204,7 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
 
     def perform_create(self, serializer):
         organization = self.request.user.membership.organization
+        assert_sale_allowed(organization)
         serializer.save(organization=organization, created_by=self.request.user)
 
     # ------------------------------------------------------------------
@@ -324,6 +322,7 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
         Optional: shift, sale_ids, time_from, time_to
         """
         from django.http import HttpResponse
+
         from .pdf import generate_seller_slip_pdf
 
         # Reuse the same logic as seller_printout to build the data dict
@@ -422,7 +421,7 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
 
     @action(detail=False, methods=["post"], url_path="bulk-commission-override")
     def bulk_commission_override(self, request):
-        
+
         """
         POST /api/v1/sales/bulk-commission-override/
 
@@ -776,9 +775,8 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
 
         organization = request.user.membership.organization
 
-        import os
+
         from django.core.files.base import ContentFile
-        from datetime import datetime
 
         filename = f"slip_{seller.pk}_{date}{'_' + shift if shift else ''}.pdf"
         slip = SavedSlip(
@@ -884,8 +882,8 @@ class TransactionViewSet(TenantQuerysetMixin, ModelViewSet):
 
     def get_permissions(self):
         if self.request.method == "POST":
-            return [IsOwnerOrManager()]
-        return [IsAuthenticated()]
+            return [IsAuthenticated(), HasActiveSubscription(), IsOwnerOrManager()]
+        return [IsAuthenticated(), HasActiveSubscription()]
 
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):
@@ -971,8 +969,8 @@ class OrganizationConfigView(APIView):
 
     def get_permissions(self):
         if self.request.method == "PATCH":
-            return [IsOrganizationOwner()]
-        return [IsOwnerOrManager()]
+            return [IsAuthenticated(), HasActiveSubscription(), IsOrganizationOwner()]
+        return [IsAuthenticated(), HasActiveSubscription()]
 
     def _get_or_create_config(self, organization):
         config, _ = OrganizationConfig.objects.get_or_create(
@@ -1017,8 +1015,8 @@ class AdditionalCostViewSet(TenantQuerysetMixin, ModelViewSet):
 
     def get_permissions(self):
         if self.action in ("create", "partial_update", "destroy"):
-            return [IsOwnerOrManager()]
-        return [IsAuthenticated()]
+            return [IsAuthenticated(), HasActiveSubscription(), IsOwnerOrManager()]
+        return [IsAuthenticated(), HasActiveSubscription()]
 
     def get_queryset(self):
         if getattr(self, "swagger_fake_view", False):

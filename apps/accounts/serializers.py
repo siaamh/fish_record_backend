@@ -1,4 +1,5 @@
 """Auth serializers."""
+
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils.text import slugify
@@ -7,13 +8,14 @@ from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from apps.billing.services import create_trial_subscription, subscription_summary
 from apps.tenants.models import Membership, Organization
 
 User = get_user_model()
 
 
 class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
-    """Add user info to the token response."""
+    """Add user info (and subscription lock state) to the token response."""
 
     def validate(self, attrs):
         data = super().validate(attrs)
@@ -22,6 +24,11 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
             "email": self.user.email,
             "full_name": self.user.full_name,
         }
+        membership = getattr(self.user, "membership", None)
+        subscription = (
+            getattr(membership.organization, "subscription", None) if membership else None
+        )
+        data["subscription"] = subscription_summary(subscription)
         return data
 
 
@@ -33,7 +40,9 @@ class RegisterSerializer(serializers.Serializer):
     password = serializers.CharField(write_only=True, min_length=8)
     org_name = serializers.CharField(max_length=255, label=_("প্রতিষ্ঠানের নাম"))
     address = serializers.CharField(required=False, allow_blank=True, default="", label=_("ঠিকানা"))
-    postal_code = serializers.CharField(max_length=20, required=False, allow_blank=True, default="", label=_("পোস্টাল কোড"))
+    postal_code = serializers.CharField(
+        max_length=20, required=False, allow_blank=True, default="", label=_("পোস্টাল কোড")
+    )
 
     def validate_email(self, value):
         if User.objects.filter(email__iexact=value).exists():
@@ -60,8 +69,13 @@ class RegisterSerializer(serializers.Serializer):
             slug = f"{base_slug}-{counter}"
             counter += 1
 
-        organization = Organization.objects.create(name=org_name, slug=slug, address=address, postal_code=postal_code)
+        organization = Organization.objects.create(
+            name=org_name, slug=slug, address=address, postal_code=postal_code
+        )
         Membership.objects.create(user=user, organization=organization, role=Membership.Role.OWNER)
+
+        # Trial subscription – 28 days by default (admin editable via SystemSetting)
+        subscription = create_trial_subscription(organization)
 
         # Build token pair for immediate login
         refresh = RefreshToken.for_user(user)
@@ -73,4 +87,5 @@ class RegisterSerializer(serializers.Serializer):
                 "email": user.email,
                 "full_name": user.full_name,
             },
+            "subscription": subscription_summary(subscription),
         }

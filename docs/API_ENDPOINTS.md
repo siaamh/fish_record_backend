@@ -68,9 +68,22 @@ Response `201 Created`:
     "id": 1,
     "email": "owner@example.com",
     "full_name": "মালিক"
+  },
+  "subscription": {
+    "status": "trialing",
+    "plan": null,
+    "plan_name": null,
+    "trial_ends_at": "2027-01-13T10:00:00Z",
+    "current_period_start": null,
+    "current_period_end": null,
+    "cancel_at_period_end": false,
+    "locked": false,
+    "days_remaining": 28
   }
 }
 ```
+
+Registration also creates a trial subscription (28 days by default — editable in Django admin under **Billing ▸ System setting**). `subscription.locked` is the client's single paywall flag.
 
 Error `400` (duplicate email or validation failure):
 ```json
@@ -108,6 +121,17 @@ Response `200 OK`:
     "id": 1,
     "email": "owner@example.com",
     "full_name": "মালিক"
+  },
+  "subscription": {
+    "status": "trialing",
+    "plan": null,
+    "plan_name": null,
+    "trial_ends_at": "2027-01-13T10:00:00Z",
+    "current_period_start": null,
+    "current_period_end": null,
+    "cancel_at_period_end": false,
+    "locked": false,
+    "days_remaining": 28
   }
 }
 ```
@@ -870,6 +894,9 @@ Response `201 Created`: Payment object
 | `GET` | `/api/v1/billing/plans/` | all | List available plans |
 | `GET` | `/api/v1/billing/subscription/` | owner | Current subscription status |
 | `POST` | `/api/v1/billing/checkout/` | owner | Initiate a checkout session |
+| `POST` | `/api/v1/billing/subscription/cancel/` | owner | Schedule cancellation at period end |
+
+All billing endpoints stay reachable even when the organization is locked, so the client can always render the paywall and buy a package.
 
 ### GET `/api/v1/billing/plans/`
 
@@ -920,25 +947,39 @@ Response `200 OK`:
   "current_period_start": "2026-06-01",
   "current_period_end": "2026-06-30",
   "trial_ends_at": null,
-  "cancel_at_period_end": false
+  "cancel_at_period_end": false,
+  "locked": false,
+  "days_remaining": 30
 }
 ```
+
+`locked` is true whenever the organization must be blocked from all feature endpoints (trial over, expired, cancelled period elapsed). `days_remaining` reports trial days while `trialing` and period days once `active`.
 
 **Status values:**
 
 | Value | Access level |
 |-------|-------------|
-| `trialing` | Full access |
+| `trialing` | Full access until `trial_ends_at`, then hard lock |
 | `active` | Full access |
-| `past_due` | Read-only (grace period) |
-| `cancelled` | Writes blocked (HTTP 402) |
-| `expired` | Writes blocked (HTTP 402) |
+| `past_due` | Full access during grace (paid plans only) |
+| `cancelled` | Full access until `current_period_end` |
+| `expired` | Locked (HTTP 402) |
+
+---
+
+### POST `/api/v1/billing/subscription/cancel/`
+
+Marks the subscription for cancellation at the end of the paid period. Access continues until `current_period_end`; a new successful payment clears the flag.
+
+Response `200 OK`: subscription object (same shape as `GET /billing/subscription/`, with `cancel_at_period_end: true`).
+
+Error `400` (`no_active_subscription`): no active paid subscription to cancel.
 
 ---
 
 ### POST `/api/v1/billing/checkout/`
 
-Initiates an SSLCommerz payment session.
+Initiates a gateway checkout session. The gateway is selected by `BILLING_GATEWAY` (default `mock`).
 
 Request:
 ```json
@@ -948,10 +989,41 @@ Request:
 Response `200 OK`:
 ```json
 {
-  "payment_url": "https://sandbox.sslcommerz.com/gwprocess/...",
-  "session_key": "abc123"
+  "payment_url": "https://api.example.com/api/v1/billing/mock-pay/7f4ee67afbea40f9acdc2b20267000e3/",
+  "session_key": "7f4ee67afbea40f9acdc2b20267000e3",
+  "tran_id": "TXN-9096B689D9B140F4",
+  "amount": "1500.00",
+  "currency": "BDT",
+  "gateway": "mock"
 }
 ```
+
+With the mock gateway, complete the purchase by calling the returned `payment_url` (see below). When `BILLING_GATEWAY=sslcommerz`, `payment_url` will point at the SSLCommerz hosted page and gateway callbacks arrive at `/api/v1/webhooks/sslcommerz/`.
+
+---
+
+### POST `/api/v1/billing/mock-pay/<session_key>/`
+
+**Mock gateway only.** Simulates the hosted checkout page completing a payment and exercises the real webhook pipeline.
+
+Request:
+```json
+{ "outcome": "success" }
+```
+
+`outcome` is one of `success`, `failed`, `cancelled`.
+
+Response `200 OK`:
+```json
+{
+  "status": "received",
+  "payment_status": "succeeded",
+  "subscription": { "status": "active", "locked": false, "...": "..." },
+  "duplicate_event": false
+}
+```
+
+On `success` the organization is unlocked immediately for the plan's period; `failed`/`cancelled` only mark the payment record.
 
 ---
 
@@ -959,11 +1031,26 @@ Response `200 OK`:
 
 | Method | Endpoint | Auth required | Description |
 |--------|----------|:---:|-------------|
-| `POST` | `/api/v1/webhooks/sslcommerz/` | ✗ (signature verified) | SSLCommerz IPN callback |
+| `POST` | `/api/v1/webhooks/mock/` | ✗ | Mock gateway completion callback |
+| `POST` | `/api/v1/webhooks/sslcommerz/` | ✗ (signature verified) | SSLCommerz IPN callback (future) |
+
+The provider is part of the path (`/api/v1/webhooks/<provider>/`); payloads are processed asynchronously by the same Celery task regardless of provider.
 
 **Throttle:** 60 requests / minute  
-**Idempotent:** duplicate `val_id` / `tran_id` values are silently ignored.  
-Webhook body is verified against SSLCommerz's validation API before any state change. Processing happens asynchronously via Celery.
+**Idempotent:** duplicate `tran_id` / `val_id` values are silently ignored.  
+Payload verification happens inside the Celery task (gateway `verify()` — SSLCommerz validation API when that gateway is enabled) before any state change.
+
+Webhook payload (mock provider):
+```json
+{
+  "provider": "mock",
+  "tran_id": "TXN-9096B689D9B140F4",
+  "status": "SUCCESS",
+  "val_id": "MOCKVAL-9F2C1B7D4A0E",
+  "amount": "1500.00",
+  "currency": "BDT"
+}
+```
 
 Response `200 OK` immediately (processing is async):
 ```json
@@ -1019,4 +1106,4 @@ Response `200 OK` immediately (processing is async):
 | Write (POST/PATCH) | ✓ | ✓ | ✗ |
 | Write after grace period | ✓ | ✗ | ✗ |
 
-Grace period default: **7 days** after `current_period_end` (configurable via `SUBSCRIPTION_GRACE_PERIOD_DAYS` env var).
+Grace period default: **7 days** after `current_period_end` (configurable via `SUBSCRIPTION_GRACE_PERIOD_DAYS` env var). Trials do **not** get a grace period — access ends the moment `trial_ends_at` passes. Auth and billing endpoints are always reachable regardless of subscription state; every blocked feature endpoint returns HTTP **402** with error code `subscription_required`.

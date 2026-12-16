@@ -1,8 +1,11 @@
 """Root URL configuration."""
+
 from django.conf import settings
 from django.contrib import admin
 from django.urls import include, path
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
+
+from apps.billing.views import GatewayWebhookView
 
 urlpatterns = [
     path("admin/", admin.site.urls),
@@ -14,6 +17,8 @@ urlpatterns = [
     path("api/v1/", include("apps.tenants.urls", namespace="tenants")),
     path("api/v1/", include("apps.trading.urls", namespace="trading")),
     path("api/v1/billing/", include("apps.billing.urls", namespace="billing")),
+    # Gateway callbacks (mock now; sslcommerz later) – signature verified in the task
+    path("api/v1/webhooks/<slug:provider>/", GatewayWebhookView.as_view(), name="gateway-webhook"),
 ]
 
 if settings.DEBUG:
