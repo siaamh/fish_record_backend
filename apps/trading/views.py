@@ -15,7 +15,7 @@ from apps.core.pagination import StandardPageNumberPagination
 from apps.core.permissions import IsOrganizationOwner, IsOwnerOrManager
 from apps.tenants.models import AdditionalCost, OrganizationConfig
 
-from .models import Party, Product, Sale, ShiftCost, Transaction
+from .models import Party, Product, Sale, SavedSlip, ShiftCost, Transaction
 from .serializers import (
     AdditionalCostSerializer,
     BulkShiftCostSerializer,
@@ -23,6 +23,7 @@ from .serializers import (
     PartySerializer,
     ProductSerializer,
     SaleSerializer,
+    SavedSlipSerializer,
     SellerPrintoutSaleSerializer,
     ShiftCostSerializer,
     TransactionSerializer,
@@ -312,6 +313,113 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
             },
         })
 
+    @action(detail=False, methods=["get"], url_path="seller-printout-pdf")
+    def seller_printout_pdf(self, request):
+        """
+        GET /api/v1/sales/seller-printout-pdf/
+
+        Same params as seller-printout — returns a PDF file instead of JSON.
+
+        Required: seller, date
+        Optional: shift, sale_ids, time_from, time_to
+        """
+        from django.http import HttpResponse
+        from .pdf import generate_seller_slip_pdf
+
+        # Reuse the same logic as seller_printout to build the data dict
+        seller_id = request.query_params.get("seller")
+        date = request.query_params.get("date")
+
+        errors = {}
+        if not seller_id:
+            errors["seller"] = _("এই ক্ষেত্রটি আবশ্যক।")
+        if not date:
+            errors["date"] = _("এই ক্ষেত্রটি আবশ্যক।")
+        if errors:
+            return Response(
+                {"error": {"code": "missing_params", "message": _("প্রয়োজনীয় প্যারামিটার নেই।"), "fields": errors}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        organization = request.user.membership.organization
+
+        try:
+            seller = Party.objects.get(pk=seller_id, organization=organization, type=Party.Type.SELLER)
+        except Party.DoesNotExist:
+            return Response(
+                {"error": {"code": "not_found", "message": _("বিক্রেতা পাওয়া যায়নি।"), "fields": {}}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        sales = Sale.objects.filter(
+            organization=organization,
+            seller=seller,
+            sale_date=date,
+            is_cancelled=False,
+        ).select_related("buyer", "product").order_by("created_at")
+
+        shift = request.query_params.get("shift")
+        if shift:
+            sales = sales.filter(shift=shift)
+
+        sale_ids_param = request.query_params.get("sale_ids")
+        if sale_ids_param:
+            try:
+                id_list = [int(i.strip()) for i in sale_ids_param.split(",") if i.strip()]
+                sales = sales.filter(pk__in=id_list)
+            except ValueError:
+                pass
+
+        time_from = request.query_params.get("time_from")
+        time_to = request.query_params.get("time_to")
+        if time_from:
+            sales = sales.filter(created_at__time__gte=time_from)
+        if time_to:
+            sales = sales.filter(created_at__time__lte=time_to)
+
+        sales = list(sales)
+
+        gross = sum((s.total for s in sales), Decimal("0"))
+        commission = sum((s.commission for s in sales), Decimal("0"))
+        additional_costs = sum((s.additional_costs_total for s in sales), Decimal("0"))
+        net = sum((s.net_to_seller for s in sales), Decimal("0"))
+        qty = sum((s.quantity for s in sales), Decimal("0"))
+
+        data = {
+            "organization": {"name": organization.name},
+            "seller": {"id": seller.pk, "name": seller.name, "phone": seller.phone},
+            "date": date,
+            "shift": shift or "all",
+            "sales": [
+                {
+                    "buyer_name": s.buyer.name if s.buyer_id else "—",
+                    "product_name": s.product.name if s.product_id else "—",
+                    "shift": s.shift,
+                    "quantity": str(s.quantity),
+                    "price_per_kg": str(s.price_per_kg),
+                    "total": str(s.total),
+                    "commission": str(s.commission),
+                    "additional_costs_total": str(s.additional_costs_total),
+                    "net_to_seller": str(s.net_to_seller),
+                }
+                for s in sales
+            ],
+            "totals": {
+                "gross_total": str(gross),
+                "commission_total": str(commission),
+                "additional_costs_total": str(additional_costs),
+                "net_total": str(net),
+                "total_quantity_kg": str(qty),
+            },
+        }
+
+        pdf_bytes = generate_seller_slip_pdf(data)
+        filename = f"slip_{seller.name}_{date}{'_' + shift if shift else ''}.pdf"
+
+        response = HttpResponse(pdf_bytes, content_type="application/pdf")
+        response["Content-Disposition"] = f'attachment; filename="{filename}"'
+        return response
+
     @action(detail=False, methods=["post"], url_path="bulk-commission-override")
     def bulk_commission_override(self, request):
         
@@ -554,6 +662,187 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
             qs = qs.filter(shift=shift)
 
         return Response(ShiftCostSerializer(qs, many=True).data)
+
+    # ------------------------------------------------------------------
+    # Saved slips (PDF stored server-side)
+    # ------------------------------------------------------------------
+
+    def _build_slip_pdf(self, request):
+        """
+        Shared builder for PDF generation endpoints.
+        Returns (pdf_bytes, seller, date, shift) or a Response on error.
+        """
+        seller_id = request.query_params.get("seller")
+        date = request.query_params.get("date")
+
+        errors = {}
+        if not seller_id:
+            errors["seller"] = _("এই ক্ষেত্রটি আবশ্যক।")
+        if not date:
+            errors["date"] = _("এই ক্ষেত্রটি আবশ্যক।")
+        if errors:
+            return Response(
+                {"error": {"code": "missing_params", "message": _("প্রয়োজনীয় প্যারামিটার নেই।"), "fields": errors}},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        organization = request.user.membership.organization
+
+        try:
+            seller = Party.objects.get(pk=seller_id, organization=organization, type=Party.Type.SELLER)
+        except Party.DoesNotExist:
+            return Response(
+                {"error": {"code": "not_found", "message": _("বিক্রেতা পাওয়া যায়নি।"), "fields": {}}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        sales = Sale.objects.filter(
+            organization=organization,
+            seller=seller,
+            sale_date=date,
+            is_cancelled=False,
+        ).select_related("buyer", "product").order_by("created_at")
+
+        shift = request.query_params.get("shift")
+        if shift:
+            sales = sales.filter(shift=shift)
+
+        sale_ids_param = request.query_params.get("sale_ids")
+        if sale_ids_param:
+            try:
+                id_list = [int(i.strip()) for i in sale_ids_param.split(",") if i.strip()]
+                sales = sales.filter(pk__in=id_list)
+            except ValueError:
+                pass
+
+        time_from = request.query_params.get("time_from")
+        time_to = request.query_params.get("time_to")
+        if time_from:
+            sales = sales.filter(created_at__time__gte=time_from)
+        if time_to:
+            sales = sales.filter(created_at__time__lte=time_to)
+
+        sales = list(sales)
+
+        gross = sum((s.total for s in sales), Decimal("0"))
+        commission = sum((s.commission for s in sales), Decimal("0"))
+        additional_costs = sum((s.additional_costs_total for s in sales), Decimal("0"))
+        net = sum((s.net_to_seller for s in sales), Decimal("0"))
+        qty = sum((s.quantity for s in sales), Decimal("0"))
+
+        data = {
+            "organization": {"name": organization.name},
+            "seller": {"id": seller.pk, "name": seller.name, "phone": seller.phone},
+            "date": date,
+            "shift": shift or "all",
+            "sales": [
+                {
+                    "buyer_name": s.buyer.name if s.buyer_id else "—",
+                    "product_name": s.product.name if s.product_id else "—",
+                    "shift": s.shift,
+                    "quantity": str(s.quantity),
+                    "price_per_kg": str(s.price_per_kg),
+                    "total": str(s.total),
+                    "commission": str(s.commission),
+                    "additional_costs_total": str(s.additional_costs_total),
+                    "net_to_seller": str(s.net_to_seller),
+                }
+                for s in sales
+            ],
+            "totals": {
+                "gross_total": str(gross),
+                "commission_total": str(commission),
+                "additional_costs_total": str(additional_costs),
+                "net_total": str(net),
+                "total_quantity_kg": str(qty),
+            },
+        }
+
+        from .pdf import generate_seller_slip_pdf
+        pdf_bytes = generate_seller_slip_pdf(data)
+        return pdf_bytes, seller, date, (shift or "")
+
+    @action(detail=False, methods=["post"], url_path="save-slip")
+    def save_slip(self, request):
+        """
+        POST /api/v1/sales/save-slip/?seller=<id>&date=<YYYY-MM-DD>[&shift=..][&sale_ids=..]
+
+        Generates the slip PDF and stores it as a SavedSlip record.
+        """
+        result = self._build_slip_pdf(request)
+        if isinstance(result, Response):
+            return result
+        pdf_bytes, seller, date, shift = result
+
+        organization = request.user.membership.organization
+
+        import os
+        from django.core.files.base import ContentFile
+        from datetime import datetime
+
+        filename = f"slip_{seller.pk}_{date}{'_' + shift if shift else ''}.pdf"
+        slip = SavedSlip(
+            organization=organization,
+            seller=seller,
+            date=date,
+            shift=shift,
+            created_by=request.user,
+        )
+        slip.file.save(filename, ContentFile(pdf_bytes), save=False)
+        slip.save()
+
+        return Response(SavedSlipSerializer(slip, context={"request": request}).data,
+                        status=status.HTTP_201_CREATED)
+
+    @action(detail=False, methods=["get"], url_path="saved-slips")
+    def saved_slips(self, request):
+        """
+        GET /api/v1/sales/saved-slips/?seller=&date=&shift=&page=
+        """
+        organization = request.user.membership.organization
+        qs = SavedSlip.objects.filter(organization=organization).select_related("seller", "created_by")
+
+        params = request.query_params
+        seller = params.get("seller")
+        if seller:
+            qs = qs.filter(seller_id=seller)
+        date = params.get("date")
+        if date:
+            qs = qs.filter(date=date)
+        shift = params.get("shift")
+        if shift:
+            qs = qs.filter(shift=shift)
+
+        paginator = StandardPageNumberPagination()
+        page = paginator.paginate_queryset(qs, request)
+        serializer = SavedSlipSerializer(page, many=True, context={"request": request})
+        return paginator.get_paginated_response(serializer.data)
+
+    @action(detail=False, methods=["get"], url_path=r"saved-slips/(?P<slip_id>\d+)/download")
+    def saved_slip_download(self, request, slip_id=None):
+        """
+        GET /api/v1/sales/saved-slips/{id}/download/
+        """
+        from django.http import FileResponse
+
+        organization = request.user.membership.organization
+        try:
+            slip = SavedSlip.objects.get(pk=slip_id, organization=organization)
+        except SavedSlip.DoesNotExist:
+            return Response(
+                {"error": {"code": "not_found", "message": _("স্লিপ পাওয়া যায়নি।"), "fields": {}}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if not slip.file:
+            return Response(
+                {"error": {"code": "file_missing", "message": _("ফাইল পাওয়া যায়নি।"), "fields": {}}},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        response = FileResponse(slip.file.open("rb"), content_type="application/pdf")
+        response["Content-Disposition"] = f'attachment; filename="{slip.file.name.rsplit("/", 1)[-1]}"'
+        return response
 
     @action(detail=True, methods=["post"], url_path="cancel")
     def cancel(self, request, pk=None):

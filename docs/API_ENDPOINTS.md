@@ -338,7 +338,11 @@ Response `200 OK`: Config object
 | `GET` | `/api/v1/sales/{id}/` | all | Retrieve a sale |
 | `PATCH` | `/api/v1/sales/{id}/` | owner, manager | Edit a sale |
 | `POST` | `/api/v1/sales/{id}/cancel/` | owner, manager | Cancel a sale |
-| `GET` | `/api/v1/sales/seller-printout/` | all | Seller daily printout |
+| `GET` | `/api/v1/sales/seller-printout/` | all | Seller daily printout (JSON) |
+| `GET` | `/api/v1/sales/seller-printout-pdf/` | all | Seller slip as PDF file |
+| `POST` | `/api/v1/sales/save-slip/` | all | Generate + store a slip PDF |
+| `GET` | `/api/v1/sales/saved-slips/` | all | List stored slips |
+| `GET` | `/api/v1/sales/saved-slips/{id}/download/` | all | Download a stored slip |
 | `POST` | `/api/v1/sales/bulk-commission-override/` | all | Override commission for a date + shift |
 | `POST` | `/api/v1/sales/bulk-add-shift-costs/` | all | Add named costs to a date + shift batch |
 | `GET` | `/api/v1/sales/shift-costs/` | all | List shift costs for a date + shift |
@@ -613,6 +617,109 @@ Response `200 OK`:
 ```
 
 Error `400` if `seller` or `date` missing.
+
+---
+
+### GET `/api/v1/sales/seller-printout-pdf/`
+
+Same parameters and filtering as `/seller-printout/`, but returns a **PDF file** instead of JSON.
+
+**Parameters:** identical to seller-printout — `seller`, `date` (required); `shift`, `sale_ids`, `time_from`, `time_to` (optional).
+
+```
+GET /api/v1/sales/seller-printout-pdf/?seller=1&date=2026-12-10
+GET /api/v1/sales/seller-printout-pdf/?seller=1&date=2026-12-10&shift=সকাল
+GET /api/v1/sales/seller-printout-pdf/?seller=1&date=2026-12-10&sale_ids=11,12,13
+```
+
+**Response:** `200 OK` with `Content-Type: application/pdf` and header:
+
+```
+Content-Disposition: attachment; filename="slip_<seller>_<date>[_<shift>].pdf"
+```
+
+The PDF contains:
+
+- Organization name (header)
+- Seller name, phone, date, shift
+- Sales table — buyer, product, quantity, price/kg, total, net per row
+- Totals block — total quantity, gross total, commission, additional costs, and **net to seller** highlighted
+
+**Client-side usage note:** Download the file as a blob:
+
+```javascript
+const res = await fetch('/api/v1/sales/seller-printout-pdf/?seller=1&date=2026-12-10', {
+  headers: { Authorization: `Bearer ${token}` }
+});
+const blob = await res.blob();
+const url = URL.createObjectURL(blob);
+window.open(url); // or share via WhatsApp / print dialog
+```
+
+> **Bangla text limitation:** The PDF uses built-in Helvetica fonts, which do not render Bangla glyphs (Bangla names appear as blank/garbled). If Bangla output in the PDF is required, a Unicode font (e.g. Noto Sans Bengali) must be embedded — ask the backend team to add it before relying on Bangla names in slips.
+
+---
+
+### POST `/api/v1/sales/save-slip/`
+
+Generates the slip PDF (same filters as `seller-printout`) and **stores it on the server** as a `SavedSlip` record. The file is saved under `MEDIA_ROOT/slips/YYYY/MM/`.
+
+**Parameters (query string):**
+
+| Param | Type | Description |
+|-------|------|-------------|
+| `seller` | int | Seller party ID (required) |
+| `date` | `YYYY-MM-DD` | Sale date (required) |
+| `shift` | string | Optional shift filter |
+| `sale_ids` | string | Optional comma-separated sale IDs |
+| `time_from` / `time_to` | `HH:MM` | Optional created-at time window |
+
+```
+POST /api/v1/sales/save-slip/?seller=1&date=2026-12-10&shift=সকাল
+```
+
+Response `201 Created`:
+```json
+{
+  "id": 4,
+  "seller": 1,
+  "seller_name": "আব্দুর রহিম",
+  "date": "2026-12-10",
+  "shift": "সকাল",
+  "file_url": "https://<host>/media/slips/2026/12/slip_1_2026-12-10_সকাল.pdf",
+  "created_by": 1,
+  "created_at": "2026-12-10T14:00:00+06:00"
+}
+```
+
+> Calling this endpoint repeatedly creates one SavedSlip per call. Deduplicate on the client if needed, or filter by `seller` + `date` + `shift` in the listing endpoint first.
+
+---
+
+### GET `/api/v1/sales/saved-slips/`
+
+Lists stored slips for the current organization.
+
+**Query parameters:**
+
+| Param | Type | Description |
+|-------|------|-------------|
+| `seller` | int | Filter by seller party ID |
+| `date` | `YYYY-MM-DD` | Filter by date |
+| `shift` | string | Filter by shift |
+| `page` / `page_size` | int | Pagination |
+
+Response `200 OK` — paginated `SavedSlip` objects (same shape as above).
+
+---
+
+### GET `/api/v1/sales/saved-slips/{id}/download/`
+
+Streams the stored PDF file.
+
+Response `200 OK` with `Content-Type: application/pdf` and `Content-Disposition: attachment`.
+
+Error `404` if the slip record or its file no longer exists.
 
 ---
 

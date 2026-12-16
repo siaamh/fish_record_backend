@@ -36,3 +36,4 @@ whitenoise==6.7.0
 # Utilities
 Pillow==11.2.1
 python-dateutil==2.9.0
+reportlab==4.2.5

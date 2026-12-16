@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Buyer, Party, Product, Sale, Seller, ShiftCost, Transaction
+from .models import Buyer, Party, Product, Sale, SavedSlip, Seller, ShiftCost, Transaction
 
 
 @admin.register(Party)
@@ -89,4 +89,12 @@ class ShiftCostAdmin(admin.ModelAdmin):
     list_display = ["name", "organization", "date", "shift", "amount", "created_by", "created_at"]
     list_filter = ["organization", "date", "shift"]
     search_fields = ["name", "organization__name"]
+    readonly_fields = ["created_by", "created_at"]
+
+
+@admin.register(SavedSlip)
+class SavedSlipAdmin(admin.ModelAdmin):
+    list_display = ["seller", "organization", "date", "shift", "file", "created_by", "created_at"]
+    list_filter = ["organization", "date", "shift"]
+    search_fields = ["seller__name", "organization__name"]
     readonly_fields = ["created_by", "created_at"]

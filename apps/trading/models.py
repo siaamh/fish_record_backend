@@ -342,6 +342,47 @@ class ShiftCost(TimeStampedModel):
         return f"{self.name} — {self.date} {self.shift} ({self.amount})"
 
 
+class SavedSlip(TimeStampedModel):
+    """
+    A generated seller slip stored as a PDF file.
+
+    Records keep the org / seller / date / shift that produced the PDF
+    so slips can be re-listed and re-downloaded later.
+    """
+
+    organization = models.ForeignKey(
+        "tenants.Organization",
+        on_delete=models.CASCADE,
+        related_name="saved_slips",
+        verbose_name=_("প্রতিষ্ঠান"),
+    )
+    seller = models.ForeignKey(
+        Party,
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name="saved_slips",
+        verbose_name=_("বিক্রেতা"),
+    )
+    date = models.DateField(_("তারিখ"), db_index=True)
+    shift = models.CharField(_("শিফট"), max_length=100, blank=True)
+    file = models.FileField(_("PDF ফাইল"), upload_to="slips/%Y/%m/")
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name="saved_slips",
+        verbose_name=_("তৈরিকারী"),
+    )
+
+    class Meta:
+        verbose_name = _("সংরক্ষিত স্লিপ")
+        verbose_name_plural = _("সংরক্ষিত স্লিপসমূহ")
+        ordering = ["-date", "-created_at"]
+
+    def __str__(self) -> str:
+        return f"Slip — {self.seller} {self.date} {self.shift}"
+
+
 class Transaction(TimeStampedModel):
     """
     A financial ledger entry for a party.

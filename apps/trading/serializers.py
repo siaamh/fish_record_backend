@@ -2,7 +2,7 @@
 from rest_framework import serializers
 
 from apps.tenants.models import AdditionalCost, OrganizationConfig
-from .models import Party, Product, Sale, ShiftCost, Transaction
+from .models import Party, Product, Sale, SavedSlip, ShiftCost, Transaction
 
 
 class PartySerializer(serializers.ModelSerializer):
@@ -340,3 +340,26 @@ class BulkShiftCostSerializer(serializers.Serializer):
     date = serializers.DateField()
     shift = serializers.CharField(max_length=100)
     costs = ShiftCostSerializer(many=True)
+
+
+# ---------------------------------------------------------------------------
+# Saved Slips
+# ---------------------------------------------------------------------------
+
+class SavedSlipSerializer(serializers.ModelSerializer):
+    seller_name = serializers.CharField(source="seller.name", read_only=True)
+    file_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = SavedSlip
+        fields = ["id", "seller", "seller_name", "date", "shift", "file_url", "created_by", "created_at"]
+        read_only_fields = ["id", "seller_name", "file_url", "created_by", "created_at"]
+
+    def get_file_url(self, obj):
+        request = self.context.get("request")
+        if obj.file and hasattr(obj.file, "url"):
+            url = obj.file.url
+            if request is not None:
+                return request.build_absolute_uri(url)
+            return url
+        return None
