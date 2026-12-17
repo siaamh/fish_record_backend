@@ -87,8 +87,8 @@ Base path `/api/v1/billing/`. None of them is ever blocked by the lock.
 |---|---|---|---|
 | GET | `/billing/plans/` | any authenticated user | package list for the paywall |
 | GET | `/billing/subscription/` | any authenticated user | current subscription block |
-| POST | `/billing/checkout/` | owner only | start a purchase/renewal |
-| POST | `/billing/subscription/cancel/` | owner only | schedule cancellation at period end |
+| POST | `/billing/checkout/` | any authenticated user | start a purchase/renewal |
+| POST | `/billing/subscription/cancel/` | any authenticated user | schedule cancellation at period end |
 
 ### 3.1 `GET /billing/plans/`
 
@@ -115,7 +115,7 @@ Base path `/api/v1/billing/`. None of them is ever blocked by the lock.
 
 ### 3.2 `POST /billing/checkout/`
 
-Request `{ "plan_id": 2 }` (owner only). Response:
+Request `{ "plan_id": 2 }` (any authenticated member — staff and managers may also purchase). Response:
 
 ```json
 {
@@ -135,13 +135,13 @@ nothing else in the app flow changes.
 
 ### 3.3 `POST /billing/subscription/cancel/`
 
-No body. Only for `status: "active"`. Returns the updated subscription block with
+No body. Only for `status: "active"`. Any authenticated member may call it. Returns the updated subscription block with
 `cancel_at_period_end: true` — access continues until `current_period_end`.
 `400` (`no_active_subscription`) otherwise.
 
 ## 4. Purchasing a package (dev flow with the mock gateway)
 
-1. Ensure the user is the owner (`subscription` purchase is owner-only).
+1. Optionally gate the purchase screen by role in your UI if you want billing decisions to be owner-only — the API itself accepts any member (owner, manager, or staff).
 2. Show plans from `GET /billing/plans/`.
 3. `POST /billing/checkout/` with the chosen `plan_id`.
 4. Open `payment_url`. With the mock gateway this is an API endpoint the app calls
@@ -176,8 +176,8 @@ No body. Only for `status: "active"`. Returns the updated subscription block wit
 Add this to the shared HTTP client, before per-screen error handling:
 
 - **HTTP 402, `error.code = "subscription_required"`** → organization is locked.
-  Discard cached feature screens and route to the paywall screen (owner sees
-  plan purchase; staff sees "ask your owner to subscribe").
+  Discard cached feature screens and route to the paywall screen (any member can
+  purchase a package directly from there).
 - **HTTP 402, `error.code = "plan_limit_exceeded"`** → subscription is fine but
   a plan cap was hit (currently monthly sale count). Show an upgrade prompt
   instead of a paywall.
@@ -201,7 +201,7 @@ Notes:
    using `days_remaining`, with a "প্যাকেজ কিনুন" action opening the plans screen.
 3. **Plans screen**: list from `/billing/plans/`, confirm → checkout → payment
    flow (§4) → update subscription block → unlock.
-4. **Account/settings screen** for owners: current plan (`plan_name`), period end
+4. **Account/settings screen**: current plan (`plan_name`), period end
    date (`current_period_end`), and a cancel action calling
    `/billing/subscription/cancel/` with a confirmation dialog ("access continues
    until <date>").

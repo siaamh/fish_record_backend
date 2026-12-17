@@ -224,10 +224,10 @@ Hosted checkouts cannot auto-charge stored cards, so renewals are owner-initiate
 
 | Method | Path | Auth | Permission gate |
 |---|---|---|---|
-| `GET` | `/api/v1/billing/plans/` | any authenticated | exempt from subscription lock |
-| `GET` | `/api/v1/billing/subscription/` | owner | exempt |
-| `POST` | `/api/v1/billing/checkout/` | owner | exempt |
-| `POST` | `/api/v1/billing/subscription/cancel/` | owner | exempt — sets `cancel_at_period_end` |
+| `GET` | `/api/v1/billing/plans/` | any member | exempt from subscription lock |
+| `GET` | `/api/v1/billing/subscription/` | any member | exempt |
+| `POST` | `/api/v1/billing/checkout/` | any member | exempt |
+| `POST` | `/api/v1/billing/subscription/cancel/` | any member | exempt — sets `cancel_at_period_end` |
 | `POST` | `/api/v1/billing/mock-pay/<session_key>/` | none (mock gateway only) | exempt — simulates the hosted checkout |
 | `POST` | `/api/v1/webhooks/<provider>/` | none (payload verified in task) | exempt — provider is `mock` today, `sslcommerz` later |
 

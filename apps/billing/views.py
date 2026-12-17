@@ -11,7 +11,6 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.core.exceptions import SubscriptionBlockedError
-from apps.core.permissions import IsOrganizationOwner
 
 from . import services
 from .models import PaymentRecord, Plan, Subscription
@@ -64,7 +63,7 @@ class SubscriptionView(APIView):
 class SubscriptionCancelView(APIView):
     """POST /api/v1/billing/subscription/cancel/ – schedule cancellation at period end."""
 
-    permission_classes = [IsAuthenticated, IsOrganizationOwner]
+    permission_classes = [IsAuthenticated]
 
     def post(self, request):
         subscription = _current_subscription(request)
@@ -83,7 +82,7 @@ class SubscriptionCancelView(APIView):
 class CheckoutView(APIView):
     """POST /api/v1/billing/checkout/ – initiate a gateway payment session."""
 
-    permission_classes = [IsAuthenticated, IsOrganizationOwner]
+    permission_classes = [IsAuthenticated]
 
     def post(self, request):
         serializer = CheckoutSerializer(data=request.data)

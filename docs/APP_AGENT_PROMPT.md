@@ -461,10 +461,10 @@ one-off additions for a date + shift batch.
 
 Every organization runs on a subscription: a 28-day trial from registration,
 then full lock (feature endpoints — reads included — return `402`
-`subscription_required`) until the owner buys a package. Billing endpoints
+`subscription_required`) until a package is bought. Billing endpoints
 (`GET /billing/plans/`, `GET /billing/subscription/`,
-`POST /billing/checkout/`, `POST /billing/subscription/cancel/`) and auth stay
-reachable while locked. Purchases currently use a mock gateway: call the
+`POST /billing/checkout/`, `POST /billing/subscription/cancel/`) are open to
+**every member role** (owner, manager, staff) and stay reachable while locked. Purchases currently use a mock gateway: call the
 returned `payment_url` (POST `{"outcome": "success"}`) to complete a test
 purchase; the real gateway swap will not change this flow.
 

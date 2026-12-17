@@ -892,9 +892,9 @@ Response `201 Created`: Payment object
 | Method | Endpoint | Roles | Description |
 |--------|----------|-------|-------------|
 | `GET` | `/api/v1/billing/plans/` | all | List available plans |
-| `GET` | `/api/v1/billing/subscription/` | owner | Current subscription status |
-| `POST` | `/api/v1/billing/checkout/` | owner | Initiate a checkout session |
-| `POST` | `/api/v1/billing/subscription/cancel/` | owner | Schedule cancellation at period end |
+| `GET` | `/api/v1/billing/subscription/` | all | Current subscription status |
+| `POST` | `/api/v1/billing/checkout/` | all | Initiate a checkout session |
+| `POST` | `/api/v1/billing/subscription/cancel/` | all | Schedule cancellation at period end |
 
 All billing endpoints stay reachable even when the organization is locked, so the client can always render the paywall and buy a package.
 
@@ -1091,8 +1091,8 @@ Response `200 OK` immediately (processing is async):
 | Role | Parties | Products | Config | Sales | Payments | Billing |
 |------|:---:|:---:|:---:|:---:|:---:|:---:|
 | `owner` | R/W | R/W | R/W | R/W | R/W | R/W |
-| `manager` | R/W | R/W | R | R/W | R/W | R |
-| `staff` | R | R | — | Create + own R | — | — |
+| `manager` | R/W | R/W | R | R/W | R/W | R/W |
+| `staff` | R | R | — | Create + own R | — | R/W |
 
 > R = read, W = write, — = no access
 
