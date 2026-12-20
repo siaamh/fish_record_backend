@@ -18,6 +18,31 @@ STATUS_LABELS = {
 }
 
 
+def _load_task_results(task_ids: list[str]):
+    """Fetch django-celery-results rows for the displayed logs, if installed."""
+    if not task_ids:
+        return {}
+    try:
+        from django_celery_results.models import TaskResult
+    except ImportError:
+        return {}
+    results = TaskResult.objects.filter(task_id__in=task_ids)
+    return {result.task_id: result for result in results}
+
+
+def _recent_task_results(limit: int = 20):
+    """Recent Celery results for billing/notifications tasks, if installed."""
+    try:
+        from django_celery_results.models import TaskResult
+    except ImportError:
+        return []
+    return list(
+        TaskResult.objects.filter(task_name__startswith="apps.")
+        .exclude(task_name__icontains="debug")
+        .order_by("-date_created")[:limit]
+    )
+
+
 class SubscriptionLogView(LoginRequiredMixin, TemplateView):
     """GET /billing/logs/ — which subscriptions locked and which activated."""
 
@@ -55,10 +80,17 @@ class SubscriptionLogView(LoginRequiredMixin, TemplateView):
         paginator = Paginator(logs, 50)
         page = paginator.get_page(request.GET.get("page"))
 
+        page_logs = list(page.object_list)
+        task_ids = [log.task_id for log in page_logs if log.task_id]
+        task_results = _load_task_results(task_ids)
+        for log in page_logs:
+            log.task_result = task_results.get(log.task_id)  # type: ignore[attr-defined]
+
         totals = SubscriptionLog.objects.all()
         context.update(
             {
                 "logs": page,
+                "recent_task_results": _recent_task_results(),
                 "total_logs": totals.count(),
                 "locked_count": totals.filter(new_status="expired").count(),
                 "activated_count": totals.filter(new_status="active").count(),

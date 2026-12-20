@@ -106,10 +106,13 @@ class SubscriptionLogAdmin(admin.ModelAdmin):
         "plan",
         "source",
         "task_name",
+        "task_id",
+        "periodic_task_name",
+        "worker",
         "created_at",
     ]
     list_filter = ["new_status", "source"]
-    search_fields = ["organization__name", "task_name", "task_id"]
+    search_fields = ["organization__name", "task_name", "task_id", "periodic_task_name", "worker"]
     readonly_fields = [f.name for f in SubscriptionLog._meta.fields]
 
     def has_add_permission(self, request):  # type: ignore[no-untyped-def]

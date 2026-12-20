@@ -20,25 +20,39 @@ _PREVIOUS_STATUS = "_fish_previous_status"
 _PREVIOUS_PLAN = "_fish_previous_plan_id"
 
 
-def _celery_context() -> tuple[str, str, str]:
-    """Return (source, task_name, task_id) for the running Celery task, if any."""
+def _celery_context() -> tuple[str, str, str, str, str]:
+    """Return (source, task_name, task_id, periodic_task_name, worker)."""
     try:
         from celery import current_task
 
         task = current_task._get_current_object() if current_task else None  # type: ignore[attr-defined]
         if task is not None and getattr(task, "request", None) is not None:
+            request = task.request
             name = getattr(task, "name", "") or ""
-            task_id = getattr(task.request, "id", None) or ""
+            task_id = getattr(request, "id", None) or ""
             if name or task_id:
                 source = (
                     SubscriptionLog.Source.WEBHOOK
                     if "process_payment" in name
                     else SubscriptionLog.Source.TASK
                 )
-                return source, name, str(task_id)
+                properties = getattr(request, "properties", None) or {}
+                periodic_task_name = (
+                    getattr(request, "periodic_task_name", None)
+                    or properties.get("periodic_task_name")
+                    or ""
+                )
+                worker = getattr(request, "hostname", None) or ""
+                return (
+                    source,
+                    name,
+                    str(task_id),
+                    str(periodic_task_name or ""),
+                    str(worker or ""),
+                )
     except Exception:  # pragma: no cover – never let logging break a task
         pass
-    return "", "", ""
+    return "", "", "", "", ""
 
 
 def _request_context() -> str:
@@ -70,7 +84,7 @@ def write_subscription_log(
     if not created and old_status == instance.status and old_plan_id == instance.plan_id:
         return  # nothing meaningful changed
 
-    source, task_name, task_id = _celery_context()
+    source, task_name, task_id, periodic_task_name, worker = _celery_context()
     if not source:
         source = _request_context()
 
@@ -83,6 +97,8 @@ def write_subscription_log(
         source=source,
         task_name=task_name,
         task_id=task_id,
+        periodic_task_name=periodic_task_name,
+        worker=worker,
         detail={
             "created": created,
             "plan_changed": old_plan_id != instance.plan_id,

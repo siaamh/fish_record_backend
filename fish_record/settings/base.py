@@ -212,6 +212,7 @@ CELERY_RESULT_SERIALIZER = "json"
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_BEAT_SCHEDULER = "django_celery_beat.schedulers:DatabaseScheduler"
 CELERY_TASK_ALWAYS_EAGER = not bool(REDIS_URL)  # run tasks inline when no broker
+CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True  # silence Celery 6.0 deprecation warning
 
 # Billing background jobs – the daily sweep is the authoritative state machine.
 CELERY_BEAT_SCHEDULE = {

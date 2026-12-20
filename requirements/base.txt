@@ -13,7 +13,7 @@ django-db-geventpool==4.0.1  # optional, comment out if not using gevent
 
 # Celery / async
 celery==5.4.0
-redis==5.0.4
+redis==6.1.0
 django-celery-beat==2.6.0
 django-celery-results==2.5.1
 

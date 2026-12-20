@@ -63,9 +63,11 @@ services:
   # ------------------------------------------------------------------
   celery_worker:
     <<: *app-common
-    command: celery -A fish_record worker -l info --concurrency 4
+    command: celery -A fish_record worker -l info --pool=solo --without-gossip --without-mingle --without-heartbeat
+    restart: unless-stopped
     environment:
       DJANGO_SETTINGS_MODULE: fish_record.settings.dev
+      FORKED_BY_MULTIPROCESSING: "1"
 
   # ------------------------------------------------------------------
   # Celery beat (scheduler)
@@ -73,6 +75,7 @@ services:
   celery_beat:
     <<: *app-common
     command: celery -A fish_record beat -l info --scheduler django_celery_beat.schedulers:DatabaseScheduler
+    restart: unless-stopped
     environment:
       DJANGO_SETTINGS_MODULE: fish_record.settings.dev
 

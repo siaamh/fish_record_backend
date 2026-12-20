@@ -264,6 +264,10 @@ class SubscriptionLog(TimeStampedModel):
     )
     task_name = models.CharField(_("টাস্কের নাম"), max_length=150, blank=True, default="")
     task_id = models.CharField(_("টাস্ক আইডি"), max_length=64, blank=True, default="")
+    periodic_task_name = models.CharField(
+        _("পিরিয়ডিক টাস্কের নাম"), max_length=150, blank=True, default=""
+    )
+    worker = models.CharField(_("ওয়ার্কার"), max_length=100, blank=True, default="")
     detail = models.JSONField(_("বিস্তারিত"), default=dict, blank=True)
 
     class Meta:
