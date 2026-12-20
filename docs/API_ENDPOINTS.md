@@ -28,7 +28,8 @@ Error format:
 8. [Payments](#8-payments)
 9. [Billing](#9-billing)
 10. [Webhooks](#10-webhooks)
-11. [Schema & Docs](#11-schema--docs)
+11. [Notifications](#11-notifications)
+12. [Schema & Docs](#12-schema--docs)
 
 ---
 
@@ -79,7 +80,8 @@ Response `201 Created`:
     "cancel_at_period_end": false,
     "locked": false,
     "days_remaining": 28
-  }
+  },
+  "unread_notifications": 1
 }
 ```
 
@@ -132,7 +134,8 @@ Response `200 OK`:
     "cancel_at_period_end": false,
     "locked": false,
     "days_remaining": 28
-  }
+  },
+  "unread_notifications": 1
 }
 ```
 
@@ -1059,7 +1062,65 @@ Response `200 OK` immediately (processing is async):
 
 ---
 
-## 11. Schema & Docs
+## 11. Notifications
+
+Universal in-app notifications: billing/subscription lifecycle messages and
+company-wide announcements. Every endpoint below is reachable for any
+authenticated member **even when the organization is subscription-locked**.
+
+| Method | Endpoint | Roles | Description |
+|--------|----------|-------|-------------|
+| `GET` | `/api/v1/notifications/` | all | The current user's notification feed (paginated) |
+| `GET` | `/api/v1/notifications/unread-count/` | all | Badge counter |
+| `POST` | `/api/v1/notifications/{id}/read/` | all | Mark one notification as read |
+| `POST` | `/api/v1/notifications/read-all/` | all | Mark every notification as read |
+
+**List filters:** `is_read=true|false`, `kind=subscription|billing|announcement|system`,
+`code=<notification code>`, pagination params.
+
+Login and register responses carry `"unread_notifications": <count>` so the app
+can render its badge immediately.
+
+### Notification object
+
+```json
+{
+  "id": 4,
+  "kind": "subscription",
+  "code": "subscription_locked",
+  "title": "সাবস্ক্রিপশন মেয়াদোত্তীর্ণ",
+  "body": "আপনার ট্রায়াল/প্যাকেজের মেয়াদ শেষ। ব্যবহার চালিয়ে যেতে একটি প্যাকেজ কিনুন।",
+  "severity": "critical",
+  "action_url": "/billing/plans/",
+  "data": {},
+  "organization": 1,
+  "is_read": false,
+  "read_at": null,
+  "created_at": "2026-12-20T13:12:17+06:00"
+}
+```
+
+**Emitted codes (backend-driven):**
+
+| `code` | `kind` | Trigger |
+|---|---|---|
+| `welcome_trial` | subscription | registration — trial started |
+| `trial_ending` | subscription | daily task when ≤3 trial days remain |
+| `subscription_locked` | subscription | trial/plan expiry locked the org |
+| `renewal_due` | subscription | daily task when ≤3 period days remain |
+| `cancellation_scheduled` | subscription | cancel endpoint accepted |
+| `payment_succeeded` | billing | gateway payment unlocked/renewed the org |
+| `payment_failed` | billing | gateway payment failed or was cancelled |
+| `announcement` | announcement | company announcement broadcast (Django admin ▸ Notifications ▸ Announcements) |
+
+Company announcements are authored and broadcast from Django admin (an admin
+action broadcasts immediately; published-but-unsent announcements are picked up
+by a daily Celery sweep). Read notifications older than 90 days are pruned by a
+nightly task.
+
+---
+
+## 12. Schema & Docs
 
 | Endpoint | Description |
 |----------|-------------|

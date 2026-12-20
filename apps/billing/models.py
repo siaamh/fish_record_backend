@@ -225,3 +225,54 @@ class WebhookEvent(TimeStampedModel):
 
     def __str__(self) -> str:
         return f"{self.provider}:{self.event_key}"
+
+
+class SubscriptionLog(TimeStampedModel):
+    """Audit trail of subscription status changes (written by signals only)."""
+
+    class Source(models.TextChoices):
+        TASK = "task", _("সেলারি টাস্ক")
+        WEBHOOK = "webhook", _("ওয়েবহুক")
+        ADMIN = "admin", _("অ্যাডমিন")
+        API = "api", _("এপিআই")
+        SYSTEM = "system", _("সিস্টেম")
+
+    subscription = models.ForeignKey(
+        Subscription,
+        on_delete=models.CASCADE,
+        related_name="logs",
+        verbose_name=_("সাবস্ক্রিপশন"),
+    )
+    organization = models.ForeignKey(
+        "tenants.Organization",
+        on_delete=models.CASCADE,
+        related_name="subscription_logs",
+        verbose_name=_("প্রতিষ্ঠান"),
+    )
+    old_status = models.CharField(_("পুরোনো অবস্থা"), max_length=20, blank=True)
+    new_status = models.CharField(_("নতুন অবস্থা"), max_length=20)
+    plan = models.ForeignKey(
+        Plan,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="subscription_logs",
+        verbose_name=_("প্যাকেজ"),
+    )
+    source = models.CharField(
+        _("উৎস"), max_length=20, choices=Source.choices, default=Source.SYSTEM
+    )
+    task_name = models.CharField(_("টাস্কের নাম"), max_length=150, blank=True, default="")
+    task_id = models.CharField(_("টাস্ক আইডি"), max_length=64, blank=True, default="")
+    detail = models.JSONField(_("বিস্তারিত"), default=dict, blank=True)
+
+    class Meta:
+        verbose_name = _("সাবস্ক্রিপশন লগ")
+        verbose_name_plural = _("সাবস্ক্রিপশন লগসমূহ")
+        ordering = ["-created_at"]
+
+    def __str__(self) -> str:
+        return (
+            f"{self.organization.name}: {self.old_status or '—'} → {self.new_status}"
+            f" ({self.source})"
+        )

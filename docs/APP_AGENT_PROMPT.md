@@ -77,6 +77,9 @@ immediately (user is logged in on register).
 
 `address` and `postal_code` are optional. Response `201`:
 
+(register and login responses also include `"unread_notifications": <count>` —
+the notification badge for §13.)
+
 ```json
 {
   "access": "<jwt>",
@@ -92,12 +95,14 @@ immediately (user is logged in on register).
     "cancel_at_period_end": false,
     "locked": false,
     "days_remaining": 28
-  }
+  },
+  "unread_notifications": 1
 }
 ```
 
 Registration also creates a **28-day free trial subscription** (backend-managed).
-`subscription.locked` is the client-side paywall flag — see §12.
+`subscription.locked` is the client-side paywall flag — see §12; login responses
+have the same shape including `unread_notifications` (§13).
 
 `400` with `fields.email` when the email is already registered.
 
@@ -456,6 +461,9 @@ one-off additions for a date + shift batch.
    paywall decision from `subscription.locked` in the login/register response and
    refetch `GET /billing/subscription/` after purchases. Full spec:
    `docs/SUBSCRIPTION_APP_CHANGES.md`.
+8. Notifications: render the badge from `unread_notifications` in auth payloads,
+   implement the notification feed/read endpoints of §13, and surface
+   `subscription_locked` / `payment_succeeded` codes prominently.
 
 ## 12. Subscription & paywall
 
@@ -464,9 +472,98 @@ then full lock (feature endpoints — reads included — return `402`
 `subscription_required`) until a package is bought. Billing endpoints
 (`GET /billing/plans/`, `GET /billing/subscription/`,
 `POST /billing/checkout/`, `POST /billing/subscription/cancel/`) are open to
-**every member role** (owner, manager, staff) and stay reachable while locked. Purchases currently use a mock gateway: call the
-returned `payment_url` (POST `{"outcome": "success"}`) to complete a test
-purchase; the real gateway swap will not change this flow.
+**every member role** (owner, manager, staff) and stay reachable while locked.
+Purchases currently use a mock gateway: call the returned `payment_url`
+(POST `{"outcome": "success"}`) to complete a test purchase; the real gateway
+swap will not change this flow.
 
-Complete payloads, status semantics, and UX guidance live in
-**`docs/SUBSCRIPTION_APP_CHANGES.md`** — implement the paywall from that file.
+### 12.1 Subscription block (login/register + `GET /billing/subscription/`)
+
+```json
+{
+  "status": "trialing",
+  "plan": null,
+  "plan_name": null,
+  "trial_ends_at": "2027-01-13T10:00:00Z",
+  "current_period_start": null,
+  "current_period_end": null,
+  "cancel_at_period_end": false,
+  "locked": false,
+  "days_remaining": 28
+}
+```
+
+- `status`: `trialing` → full access until `trial_ends_at`, then hard lock;
+  `active` → full until `current_period_end`; `past_due` → full during grace
+  (paid plans only, urge renewal); `cancelled` → full until
+  `current_period_end`; `expired` → locked.
+- `locked` is the authoritative paywall flag regardless of `status`;
+  `days_remaining` is trial days while `trialing`, period days once `active`.
+
+### 12.2 Billing endpoints (all roles, never blocked)
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/billing/plans/` | `{"count": n, "results": [ {id, code, name, price, currency, billing_interval, max_users, max_sales_per_month, features, is_active, sort_order} ]}`; `max_sales_per_month: null` = unlimited |
+| GET | `/billing/subscription/` | subscription block (§12.1) — refetch after payments/402s/app resume |
+| POST | `/billing/checkout/` | body `{ "plan_id": 2 }` → `{payment_url, session_key, tran_id, amount, currency, gateway}` |
+| POST | `/billing/subscription/cancel/` | no body; only when `active`; returns block with `cancel_at_period_end: true`; `400 no_active_subscription` otherwise |
+
+Purchase flow: plans → checkout → POST `payment_url` with body
+`{"outcome": "success"}` (`failed`/`cancelled` test the failure path) → response
+carries `payment_status: "succeeded"` plus the fresh subscription block →
+replace cached block, dismiss paywall, resume normal flows. With a real gateway,
+`payment_url` becomes a hosted web page: open it in a webview and poll
+`GET /billing/subscription/` until `locked: false`.
+
+### 12.3 Lock handling rules
+
+- Intercept HTTP `402` in the shared HTTP client: `subscription_required` →
+  paywall route; `plan_limit_exceeded` → upgrade prompt (monthly sale cap hit).
+- Reads fail too — GET lists can 402. The lock is organization-wide: staff and
+  manager accounts get the same 402. `/auth/*`, `/organization/`, and
+  `/billing/*` always remain callable.
+- Never gate features client-side only; the trial window is enforced by
+  backend background jobs.
+- UX: trial banner from `days_remaining`, plans/purchase screen, settings view
+  of plan + period end with cancel action (confirmation: access continues until
+  the period end date).
+
+Full payloads and UX guidance: `docs/SUBSCRIPTION_APP_CHANGES.md`.
+
+
+## 13. Notifications
+
+Every user has an in-app notification feed (billing/subscription lifecycle
+messages and company announcements). These endpoints are **never blocked** by
+the subscription lock; any authenticated member may call them.
+
+| Method | Path | Roles | Purpose |
+|---|---|---|---|
+| GET | `/notifications/` | all | paginated feed; filters `is_read`, `kind`, `code` |
+| GET | `/notifications/unread-count/` | all | badge counter → `{"count": n}` |
+| POST | `/notifications/{id}/read/` | all | mark one read; returns the updated object |
+| POST | `/notifications/read-all/` | all | clear the badge → `{"updated": n}` |
+
+Auth payloads carry `"unread_notifications": <count>` — render the badge from
+that and refresh it from `unread-count` after visiting the feed.
+
+Notification object:
+
+```json
+{
+  "id": 4, "kind": "subscription", "code": "subscription_locked",
+  "title": "সাবস্ক্রিপশন মেয়াদোত্তীর্ণ",
+  "body": "আপনার ট্রায়াল/প্যাকেজের মেয়াদ শেষ। ব্যবহার চালিয়ে যেতে একটি প্যাকেজ কিনুন।",
+  "severity": "critical", "action_url": "/billing/plans/", "data": {},
+  "organization": 1, "is_read": false, "read_at": null,
+  "created_at": "2026-12-20T13:12:17+06:00"
+}
+```
+
+Codes to expect: `welcome_trial`, `trial_ending`, `subscription_locked`,
+`renewal_due`, `cancellation_scheduled`, `payment_succeeded`, `payment_failed`,
+`announcement`. `kind` groups them (`subscription`, `billing`, `announcement`,
+`system`) and `severity` is `info` | `warning` | `critical` — style badges and
+alerts accordingly. `action_url` is a deep-link hint inside the app (e.g. open
+the paywall plans screen for `subscription_locked`).

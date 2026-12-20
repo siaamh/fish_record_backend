@@ -274,3 +274,36 @@ BILLING_GATEWAY=mock                 # mock | sslcommerz (future)
 ## 14. Verified behaviour
 
 An end-to-end smoke run (temporary SQLite settings) confirmed: registration returns a 28-day `trialing` subscription with `locked=false`; party creation succeeds while trialing; after `expire_trial` runs, `GET` and `POST /api/v1/parties/` return HTTP 402 `subscription_required` while `/billing/subscription/`, `/billing/plans/` and login remain reachable; `checkout` + mock-pay flips the subscription to `active` with `locked=false` and restores feature access; replaying the same webhook payload is a no-op; `scan_subscriptions` completes as a safe no-op.
+
+## 15. Notifications
+
+Billing lifecycle events surface as universal in-app notifications through
+`apps.notifications`: `welcome_trial` (registration), `trial_ending` and
+`renewal_due` (daily reminder task), `subscription_locked` (every lock
+transition), `payment_succeeded` / `payment_failed` (payment outcomes) and
+`cancellation_scheduled`. Company-authored `Announcement` rows broadcast to all
+active users from Django admin (immediate action plus a daily sweep) and read
+notifications are pruned after 90 days. Notification rows are deduplicated per
+recipient (`recipient` + `dedupe_key` unique), reminder tasks dedupe per
+subscription per day, and the feed endpoints (`/api/v1/notifications/…`) are
+exempt from the subscription lock so locked orgs still see billing messages.
+
+## 16. Subscription audit log + HTML page
+
+`apps/billing/signals.py` (registered from `BillingConfig.ready()`) audits every
+`Subscription` save: `pre_save` stashes the previous status/plan, `post_save`
+writes a `SubscriptionLog` row whenever the status or plan actually changed
+(creation included). The running Celery task is detected from
+`celery.current_task`, so each row records `source` (`task` / `webhook` /
+`admin` / `system`) plus the task's name and id — `expire_trial`,
+`scan_subscriptions` and `process_payment_event` are all identifiable in the
+trail. No service code participates; the funnel stays signal-only.
+
+The log is visible two ways: a readonly Jazzmin model admin
+(**Billing ▸ Subscription logs**) and a standalone staff-only HTML page at
+`/billing/logs/` (`apps/billing/log_views.py`, template
+`apps/billing/templates/billing/subscription_log.html`). The page shows total /
+locked (`new_status=expired`) / activated (`new_status=active`) summary cards,
+the chronological change trail with old → new status badges and the responsible
+task, and filters by organization id, change type (`locked` / `activated`) and
+source, paginated 50 per page.

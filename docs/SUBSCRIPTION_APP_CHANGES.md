@@ -14,8 +14,9 @@ the app behaves exactly as before. When the trial ends without a purchased
 package, the whole organization is **locked**: every feature endpoint — parties,
 sales, transactions, config, costs, slips — returns **HTTP 402** for **reads as
 well as writes**. Login/refresh/logout, `/organization/`, and all `/billing/`
-endpoints keep working so the app can show a paywall and let the owner buy a
-package. Buying a package re-unlocks everything immediately.
+endpoints keep working so the app can show a paywall and let any member (owner,
+manager, or staff) buy a package. Buying a package re-unlocks everything
+immediately for the whole organization.
 
 ## 2. New/changed response payloads
 
@@ -89,6 +90,11 @@ Base path `/api/v1/billing/`. None of them is ever blocked by the lock.
 | GET | `/billing/subscription/` | any authenticated user | current subscription block |
 | POST | `/billing/checkout/` | any authenticated user | start a purchase/renewal |
 | POST | `/billing/subscription/cancel/` | any authenticated user | schedule cancellation at period end |
+| POST | `/billing/mock-pay/<session_key>/` | no auth (mock gateway only) | simulate the hosted checkout completing |
+| POST | `/webhooks/<provider>/` | no auth (backend/gateway use) | gateway callback — the app never calls this |
+
+All four `/billing/*` member endpoints accept **any role** (owner, manager,
+staff) and are never blocked by the lock.
 
 ### 3.1 `GET /billing/plans/`
 
@@ -138,6 +144,25 @@ nothing else in the app flow changes.
 No body. Only for `status: "active"`. Any authenticated member may call it. Returns the updated subscription block with
 `cancel_at_period_end: true` — access continues until `current_period_end`.
 `400` (`no_active_subscription`) otherwise.
+
+### 3.4 `POST /billing/mock-pay/<session_key>/`
+
+Mock gateway only — simulates the hosted checkout completing and runs the real
+payment pipeline. Request body `{ "outcome": "success" }` (`success` |
+`failed` | `cancelled`). Response:
+
+```json
+{
+  "status": "received",
+  "payment_status": "succeeded",
+  "subscription": { "status": "active", "locked": false },
+  "duplicate_event": false
+}
+```
+
+On `success` the organization is unlocked immediately for the plan's period.
+`failed`/`cancelled` only mark the payment record — the subscription stays as
+it was.
 
 ## 4. Purchasing a package (dev flow with the mock gateway)
 
@@ -209,3 +234,24 @@ Notes:
    resume; `GET /billing/subscription/` is cheap and always available.
 6. Money fields (`price`, `amount`) are decimal strings — parse with
    decimal-safe handling, as with all other backend money values.
+
+## 7. Notifications emitted alongside billing events
+
+Auth payloads also include `"unread_notifications": <count>` (see
+`docs/APP_AGENT_PROMPT.md` §13 for the feed endpoints). Codes emitted by this
+subscription system:
+
+| `code` | When |
+|---|---|
+| `welcome_trial` | registration — the 28-day trial has started |
+| `trial_ending` | daily job, ≤3 trial days remain |
+| `subscription_locked` | trial/plan expiry locked the organization |
+| `renewal_due` | daily job, ≤3 period days remain on a paid plan |
+| `cancellation_scheduled` | the cancel endpoint was accepted |
+| `payment_succeeded` | gateway payment unlocked/renewed the organization |
+| `payment_failed` | gateway payment failed or was cancelled |
+| `announcement` | company-wide message broadcast from the backend admin |
+
+Treat `subscription_locked` (severity `critical`) as the trigger to open the
+paywall immediately if the app is open, and `payment_succeeded` as the cue to
+refetch `GET /billing/subscription/` and dismiss the paywall.

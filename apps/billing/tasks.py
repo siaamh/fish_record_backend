@@ -7,6 +7,8 @@ import logging
 from celery import shared_task
 from django.utils import timezone
 
+from apps.notifications.services import notify_org
+
 from . import services
 from .gateways import get_gateway
 from .models import PaymentRecord, WebhookEvent
@@ -88,21 +90,38 @@ def process_payment_event(self, webhook_event_id: int) -> dict:  # type: ignore[
 
 @shared_task(name="apps.billing.tasks.send_trial_reminders")
 def send_trial_reminders() -> dict:
-    """Log reminders near trial end (email delivery lands with the notification story)."""
+    """Create trial-ending and renewal-due notifications (deduped per day)."""
     from datetime import timedelta
 
     from django.utils import timezone
 
     from .models import Subscription
 
+    today = timezone.localdate()
     horizon = timezone.now() + timedelta(days=3)
-    soon = Subscription.objects.filter(
+
+    counts = {"trial_ending": 0, "renewal_due": 0}
+
+    for subscription in Subscription.objects.filter(
         status=Subscription.Status.TRIALING, trial_ends_at__lte=horizon
-    )
-    for subscription in soon:
-        logger.info(
-            "Trial ending soon for org %s (ends %s)",
-            subscription.organization_id,
-            subscription.trial_ends_at,
+    ):
+        before = subscription.organization.notifications.count()
+        notify_org(
+            subscription.organization,
+            code="trial_ending",
+            dedupe_key=f"trial_ending:{subscription.pk}:{today}",
         )
-    return {"notified": soon.count()}
+        counts["trial_ending"] += subscription.organization.notifications.count() - before
+
+    for subscription in Subscription.objects.filter(
+        status=Subscription.Status.ACTIVE, current_period_end__lte=horizon
+    ):
+        before = subscription.organization.notifications.count()
+        notify_org(
+            subscription.organization,
+            code="renewal_due",
+            dedupe_key=f"renewal_due:{subscription.pk}:{today}",
+        )
+        counts["renewal_due"] += subscription.organization.notifications.count() - before
+
+    return counts

@@ -68,6 +68,7 @@ LOCAL_APPS = [
     "apps.accounts",
     "apps.tenants",
     "apps.billing",
+    "apps.notifications",
     "apps.trading",
 ]
 
@@ -221,6 +222,14 @@ CELERY_BEAT_SCHEDULE = {
     "billing-trial-reminders": {
         "task": "apps.billing.tasks.send_trial_reminders",
         "schedule": crontab(hour=9, minute=0),
+    },
+    "notifications-publish-announcements": {
+        "task": "apps.notifications.tasks.publish_pending_announcements",
+        "schedule": crontab(hour=9, minute=10),
+    },
+    "notifications-prune-read": {
+        "task": "apps.notifications.tasks.prune_read_notifications",
+        "schedule": crontab(hour=3, minute=30),
     },
 }
 
@@ -380,6 +389,8 @@ JAZZMIN_SETTINGS = {
         "billing.Subscription": "fas fa-credit-card",
         "billing.PaymentRecord": "fas fa-money-check-alt",
         "billing.WebhookEvent": "fas fa-inbox",
+        "notifications.Announcement": "fas fa-bullhorn",
+        "notifications.Notification": "fas fa-bell",
         "trading.Seller": "fas fa-truck",
         "trading.Buyer": "fas fa-shopping-bag",
         "trading.Product": "fas fa-fish",
@@ -397,6 +408,8 @@ JAZZMIN_SETTINGS = {
         "billing.Subscription",
         "billing.PaymentRecord",
         "billing.WebhookEvent",
+        "notifications.Announcement",
+        "notifications.Notification",
         "trading.Seller",
         "trading.Buyer",
         "trading.Product",

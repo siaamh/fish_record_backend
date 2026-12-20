@@ -8,7 +8,11 @@ from rest_framework import serializers
 from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
-from apps.billing.services import create_trial_subscription, subscription_summary
+from apps.billing.services import (
+    create_trial_subscription,
+    subscription_summary,
+)
+from apps.notifications.services import notify, unread_count
 from apps.tenants.models import Membership, Organization
 
 User = get_user_model()
@@ -29,6 +33,7 @@ class CustomTokenObtainPairSerializer(TokenObtainPairSerializer):
             getattr(membership.organization, "subscription", None) if membership else None
         )
         data["subscription"] = subscription_summary(subscription)
+        data["unread_notifications"] = unread_count(self.user)
         return data
 
 
@@ -77,6 +82,14 @@ class RegisterSerializer(serializers.Serializer):
         # Trial subscription – 28 days by default (admin editable via SystemSetting)
         subscription = create_trial_subscription(organization)
 
+        # Welcome notification (deduped per user)
+        notify(
+            recipient=user,
+            organization=organization,
+            code="welcome_trial",
+            dedupe_key=f"welcome_trial:{user.pk}",
+        )
+
         # Build token pair for immediate login
         refresh = RefreshToken.for_user(user)
         return {
@@ -88,4 +101,5 @@ class RegisterSerializer(serializers.Serializer):
                 "full_name": user.full_name,
             },
             "subscription": subscription_summary(subscription),
+            "unread_notifications": unread_count(user),
         }

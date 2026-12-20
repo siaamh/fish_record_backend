@@ -14,6 +14,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.core.exceptions import PlanLimitExceededError
+from apps.notifications.services import notify_org
 
 from .gateways import get_gateway
 from .models import PaymentRecord, Plan, Subscription, SystemSetting, WebhookEvent
@@ -80,11 +81,17 @@ def extend_trial(subscription: Subscription, days: int) -> Subscription:
 
 
 def mark_expired(subscription: Subscription) -> bool:
-    """Idempotently lock an organization out."""
+    """Idempotently lock an organization out and notify its members."""
     if subscription.status == Subscription.Status.EXPIRED:
         return False
     subscription.status = Subscription.Status.EXPIRED
     subscription.save(update_fields=["status", "updated_at"])
+    window_end = subscription.current_period_end or subscription.trial_ends_at
+    notify_org(
+        subscription.organization,
+        code="subscription_locked",
+        dedupe_key=f"subscription_locked:{subscription.pk}:{window_end}",
+    )
     return True
 
 
@@ -100,6 +107,11 @@ def request_cancellation(subscription: Subscription) -> Subscription:
     subscription.cancel_at_period_end = True
     subscription.cancelled_at = timezone.now()
     subscription.save(update_fields=["cancel_at_period_end", "cancelled_at", "updated_at"])
+    notify_org(
+        subscription.organization,
+        code="cancellation_scheduled",
+        dedupe_key=f"cancellation_scheduled:{subscription.pk}:{subscription.current_period_end}",
+    )
     return subscription
 
 
@@ -234,6 +246,12 @@ def apply_successful_payment(payment: PaymentRecord, val_id: str | None = None) 
             "updated_at",
         ]
     )
+    notify_org(
+        subscription.organization,
+        code="payment_succeeded",
+        dedupe_key=f"payment_succeeded:{payment.pk}",
+        data={"plan": plan.code, "amount": str(payment.amount), "tran_id": payment.tran_id},
+    )
     return subscription
 
 
@@ -242,6 +260,12 @@ def apply_failed_payment(payment: PaymentRecord, outcome: str) -> None:
         PaymentRecord.Status.FAILED if outcome == "failed" else PaymentRecord.Status.CANCELLED
     )
     payment.save(update_fields=["status", "updated_at"])
+    notify_org(
+        payment.organization,
+        code="payment_failed",
+        dedupe_key=f"payment_failed:{payment.pk}",
+        data={"tran_id": payment.tran_id, "outcome": outcome},
+    )
 
 
 def record_webhook_event(*, provider: str, payload: dict) -> tuple[WebhookEvent, bool]:

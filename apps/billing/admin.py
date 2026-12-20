@@ -5,7 +5,7 @@ from django.utils import timezone
 from django.utils.translation import gettext_lazy as _
 
 from . import services
-from .models import PaymentRecord, Plan, Subscription, SystemSetting, WebhookEvent
+from .models import PaymentRecord, Plan, Subscription, SubscriptionLog, SystemSetting, WebhookEvent
 
 
 @admin.register(SystemSetting)
@@ -95,6 +95,28 @@ class SubscriptionAdmin(admin.ModelAdmin):
             subscription.cancel_at_period_end = False
             subscription.cancelled_at = None
             subscription.save()
+
+
+@admin.register(SubscriptionLog)
+class SubscriptionLogAdmin(admin.ModelAdmin):
+    list_display = [
+        "organization",
+        "old_status",
+        "new_status",
+        "plan",
+        "source",
+        "task_name",
+        "created_at",
+    ]
+    list_filter = ["new_status", "source"]
+    search_fields = ["organization__name", "task_name", "task_id"]
+    readonly_fields = [f.name for f in SubscriptionLog._meta.fields]
+
+    def has_add_permission(self, request):  # type: ignore[no-untyped-def]
+        return False
+
+    def has_delete_permission(self, request, obj=None):  # type: ignore[no-untyped-def]
+        return False
 
 
 @admin.register(PaymentRecord)

@@ -5,6 +5,7 @@ from django.contrib import admin
 from django.urls import include, path
 from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 
+from apps.billing.log_views import SubscriptionLogView
 from apps.billing.views import GatewayWebhookView
 
 urlpatterns = [
@@ -17,8 +18,11 @@ urlpatterns = [
     path("api/v1/", include("apps.tenants.urls", namespace="tenants")),
     path("api/v1/", include("apps.trading.urls", namespace="trading")),
     path("api/v1/billing/", include("apps.billing.urls", namespace="billing")),
+    path("api/v1/", include("apps.notifications.urls", namespace="notifications")),
     # Gateway callbacks (mock now; sslcommerz later) – signature verified in the task
     path("api/v1/webhooks/<slug:provider>/", GatewayWebhookView.as_view(), name="gateway-webhook"),
+    # Staff-only HTML audit page: which subscription locked / activated
+    path("billing/logs/", SubscriptionLogView.as_view(), name="subscription-logs"),
 ]
 
 if settings.DEBUG:

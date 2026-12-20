@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="bn">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>সাবস্ক্রিপশন লগ — Fish Record</title>
+  <style>
+    body { font-family: "Segoe UI", "Noto Sans Bengali", sans-serif; margin: 0; background: #f4f7f6; color: #1f2d3d; }
+    header { background: #0f4c5c; color: #fff; padding: 16px 24px; }
+    header h1 { margin: 0; font-size: 20px; }
+    header p { margin: 4px 0 0; font-size: 13px; opacity: .8; }
+    main { padding: 24px; max-width: 1100px; margin: 0 auto; }
+    .cards { display: flex; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
+    .card { flex: 1 1 160px; background: #fff; border-radius: 10px; padding: 16px; box-shadow: 0 1px 3px rgba(16,24,40,.12); }
+    .card h2 { margin: 0 0 6px; font-size: 13px; font-weight: 600; color: #5b6b7b; text-transform: uppercase; }
+    .card p { margin: 0; font-size: 26px; font-weight: 700; }
+    .card.locked p { color: #b3261e; }
+    .card.activated p { color: #146c2e; }
+    form.filters { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+    form.filters input, form.filters select { padding: 6px 10px; border: 1px solid #cbd5d9; border-radius: 6px; }
+    table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 10px; overflow: hidden; box-shadow: 0 1px 3px rgba(16,24,40,.12); }
+    th, td { padding: 10px 12px; font-size: 14px; text-align: left; border-bottom: 1px solid #e6edf0; }
+    th { background: #eef4f5; font-size: 12px; text-transform: uppercase; color: #546a75; }
+    .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; }
+    .badge.expired { background: #fdecea; color: #b3261e; }
+    .badge.active { background: #e7f5ec; color: #146c2e; }
+    .badge.trialing { background: #e8f0fe; color: #1a4fa0; }
+    .badge.past_due { background: #fff4e5; color: #9a6200; }
+    .badge.cancelled { background: #eceff1; color: #546e7b; }
+    .meta { color: #6b7c8a; font-size: 12px; }
+    .pager { margin: 16px 0; font-size: 14px; }
+    .pager a { text-decoration: none; color: #0f4c5c; }
+  </style>
+</head>
+<body>
+<header>
+  <h1>সাবস্ক্রিপশন লগ — কোনটা বন্ধ হলো, কোনটা চালু হলো</h1>
+  <p>প্রতিটি status পরিবর্তন signal-এর মাধ্যমে এখানে স্বয়ংক্রিয়ভাবে লগ হয় (Celery টাস্কের নামসহ)।</p>
+</header>
+<main>
+  <div class="cards">
+    <div class="card"><h2>মোট লগ</h2><p>{{ total_logs }}</p></div>
+    <div class="card locked"><h2>বন্ধ (expired)</h2><p>{{ locked_count }}</p></div>
+    <div class="card activated"><h2>চালু (active)</h2><p>{{ activated_count }}</p></div>
+  </div>
+
+  <form class="filters" method="get">
+    <input type="text" name="organization" placeholder="প্রতিষ্ঠান ID" value="{{ filters.organization }}">
+    <select name="change">
+      <option value="">সব পরিবর্তন</option>
+      <option value="locked" {% if filters.change == 'locked' %}selected{% endif %}>শুধু বন্ধ হওয়া</option>
+      <option value="activated" {% if filters.change == 'activated' %}selected{% endif %}>শুধু চালু হওয়া</option>
+    </select>
+    <select name="source">
+      <option value="">সব উৎস</option>
+      {% for value, label in source_choices %}
+        <option value="{{ value }}" {% if filters.source == value %}selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+    <button type="submit">ফিল্টার</button>
+  </form>
+
+  <table>
+    <thead>
+      <tr>
+        <th>সময়</th>
+        <th>প্রতিষ্ঠান</th>
+        <th>পরিবর্তন</th>
+        <th>প্যাকেজ</th>
+        <th>উৎস / টাস্ক</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for log in logs %}
+        <tr>
+          <td>{{ log.created_at|date:"Y-m-d H:i" }}</td>
+          <td>{{ log.organization.name }} <span class="meta">#{{ log.organization_id }}</span></td>
+          <td>
+            {% if log.old_status %}
+              <span class="badge {{ log.old_status }}">{{ log.old_status }}</span> →
+            {% else %}
+              নতুন:
+            {% endif %}
+            <span class="badge {{ log.new_status }}">{{ log.new_status }}</span>
+          </td>
+          <td>{{ log.plan.name|default_if_none:"—" }}</td>
+          <td>
+            {{ log.get_source_display }}
+            {% if log.task_name %}<div class="meta">{{ log.task_name }}{% if log.task_id %} · {{ log.task_id }}{% endif %}</div>{% endif %}
+          </td>
+        </tr>
+      {% empty %}
+        <tr><td colspan="5">এখনও কোনো পরিবর্তন লগ হয়নি।</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <div class="pager">
+    {% if logs.has_previous %}<a href="?page={{ logs.previous_page_number }}&organization={{ filters.organization }}&change={{ filters.change }}&source={{ filters.source }}">← আগের</a>{% endif %}
+    <span>পৃষ্ঠা {{ logs.number }} / {{ logs.paginator.num_pages }}</span>
+    {% if logs.has_next %}<a href="?page={{ logs.next_page_number }}&organization={{ filters.organization }}&change={{ filters.change }}&source={{ filters.source }}">পরের →</a>{% endif %}
+  </div>
+</main>
+</body>
+</html>
