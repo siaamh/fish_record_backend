@@ -124,4 +124,6 @@ def send_trial_reminders() -> dict:
         )
         counts["renewal_due"] += subscription.organization.notifications.count() - before
 
+
+
     return counts
