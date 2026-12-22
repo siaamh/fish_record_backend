@@ -215,6 +215,9 @@ Parties are sellers or buyers scoped to the current organization.
 |-------|------|-------------|
 | `type` | `seller` \| `buyer` | Filter by party type |
 | `is_active` | `true` \| `false` | Filter active/inactive |
+| `shift` | string | Filter parties with non-cancelled sales in this exact shift |
+| `date_from` | `YYYY-MM-DD` | Optional start date for `shift` filter and `total_shifts` count |
+| `date_to` | `YYYY-MM-DD` | Optional end date for `shift` filter and `total_shifts` count |
 | `search` | string | Search by name or phone |
 | `page` | int | Page number |
 | `page_size` | int | Results per page (max 100) |
@@ -231,6 +234,8 @@ Parties are sellers or buyers scoped to the current organization.
   "credit": "1500.00",
   "debit": "0.00",
   "is_active": true,
+  "total_shifts": 3,
+  "shifts": ["বিকাল", "সকাল"],
   "created_at": "2026-01-01T10:00:00+06:00"
 }
 ```

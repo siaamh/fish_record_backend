@@ -67,15 +67,102 @@ class PartyViewSet(TenantQuerysetMixin, ModelViewSet):
     def get_queryset(self):
         qs = super().get_queryset()
 
-        party_type = self.request.query_params.get("type")
+        params = self.request.query_params
+        party_type = params.get("type")
         if party_type in (Party.Type.SELLER, Party.Type.BUYER):
             qs = qs.filter(type=party_type)
 
-        is_active = self.request.query_params.get("is_active")
+        is_active = params.get("is_active")
         if is_active is not None:
             qs = qs.filter(is_active=is_active.lower() == "true")
 
+        shift = params.get("shift")
+        if shift:
+            org = self.request.user.membership.organization
+            sale_qs = Sale.objects.filter(
+                organization=org,
+                is_cancelled=False,
+                shift=shift,
+            )
+            date_from = params.get("date_from")
+            date_to = params.get("date_to")
+            if date_from:
+                sale_qs = sale_qs.filter(sale_date__gte=date_from)
+            if date_to:
+                sale_qs = sale_qs.filter(sale_date__lte=date_to)
+            qs = qs.filter(
+                (models.Q(type=Party.Type.SELLER) & models.Q(pk__in=sale_qs.values("seller_id")))
+                | (models.Q(type=Party.Type.BUYER) & models.Q(pk__in=sale_qs.values("buyer_id")))
+            )
+
         return qs
+
+    def _annotate_party_shifts(self, parties, request):
+        """Attach _total_shifts and _shift_names in at most 2 queries (no N+1)."""
+        parties = list(parties)
+        if not parties:
+            return parties
+
+        org = request.user.membership.organization
+        params = request.query_params
+        date_from = params.get("date_from")
+        date_to = params.get("date_to")
+        shift = params.get("shift")
+
+        seller_ids = [p.pk for p in parties if p.type == Party.Type.SELLER]
+        buyer_ids = [p.pk for p in parties if p.type == Party.Type.BUYER]
+
+        base_qs = Sale.objects.filter(
+            organization=org,
+            is_cancelled=False,
+        ).exclude(shift="")
+        if date_from:
+            base_qs = base_qs.filter(sale_date__gte=date_from)
+        if date_to:
+            base_qs = base_qs.filter(sale_date__lte=date_to)
+        if shift:
+            base_qs = base_qs.filter(shift=shift)
+
+        batches_by_party: dict[int, set[tuple[Any, str]]] = {}
+        names_by_party: dict[int, set[str]] = {}
+
+        if seller_ids:
+            for row in (
+                base_qs.filter(seller_id__in=seller_ids)
+                .values("seller_id", "sale_date", "shift")
+                .distinct()
+            ):
+                pid = row["seller_id"]
+                batches_by_party.setdefault(pid, set()).add((row["sale_date"], row["shift"]))
+                names_by_party.setdefault(pid, set()).add(row["shift"])
+
+        if buyer_ids:
+            for row in (
+                base_qs.filter(buyer_id__in=buyer_ids)
+                .values("buyer_id", "sale_date", "shift")
+                .distinct()
+            ):
+                pid = row["buyer_id"]
+                batches_by_party.setdefault(pid, set()).add((row["sale_date"], row["shift"]))
+                names_by_party.setdefault(pid, set()).add(row["shift"])
+
+        for party in parties:
+            party._total_shifts = len(batches_by_party.get(party.pk, ()))
+            party._shift_names = sorted(names_by_party.get(party.pk, ()))
+
+        return parties
+
+    def list(self, request, *args, **kwargs):
+        queryset = self.filter_queryset(self.get_queryset())
+        page = self.paginate_queryset(queryset)
+        if page is not None:
+            self._annotate_party_shifts(page, request)
+            serializer = self.get_serializer(page, many=True)
+            return self.get_paginated_response(serializer.data)
+
+        parties = self._annotate_party_shifts(queryset, request)
+        serializer = self.get_serializer(parties, many=True)
+        return Response(serializer.data)
 
     def get_permissions(self):
         if self.action in ("create", "partial_update"):

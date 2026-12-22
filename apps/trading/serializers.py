@@ -14,6 +14,9 @@ from .models import (
 
 
 class PartySerializer(serializers.ModelSerializer):
+    total_shifts = serializers.SerializerMethodField()
+    shifts = serializers.SerializerMethodField()
+
     class Meta:
         model = Party
         fields = [
@@ -25,9 +28,17 @@ class PartySerializer(serializers.ModelSerializer):
             "credit",
             "debit",
             "is_active",
+            "total_shifts",
+            "shifts",
             "created_at",
         ]
-        read_only_fields = ["id", "credit", "debit", "created_at"]
+        read_only_fields = ["id", "credit", "debit", "total_shifts", "shifts", "created_at"]
+
+    def get_total_shifts(self, obj):
+        return getattr(obj, "_total_shifts", 0)
+
+    def get_shifts(self, obj):
+        return getattr(obj, "_shift_names", [])
 
 
 class PartyDetailSerializer(PartySerializer):
@@ -37,7 +48,9 @@ class PartyDetailSerializer(PartySerializer):
         fields = [*PartySerializer.Meta.fields, "shift_summary"]
         read_only_fields = [*PartySerializer.Meta.read_only_fields, "shift_summary"]
 
-    def get_shift_summary(self, obj):
+    def _get_summary(self, obj):
+        if hasattr(obj, "_cached_shift_summary"):
+            return obj._cached_shift_summary
         request = self.context.get("request")
         date_from = None
         date_to = None
@@ -46,7 +59,20 @@ class PartyDetailSerializer(PartySerializer):
             date_from = request.query_params.get("date_from")
             date_to = request.query_params.get("date_to")
             shift = request.query_params.get("shift")
-        return build_party_shift_summary(obj, date_from=date_from, date_to=date_to, shift=shift)
+        summary = build_party_shift_summary(
+            obj, date_from=date_from, date_to=date_to, shift=shift
+        )
+        obj._cached_shift_summary = summary
+        return summary
+
+    def get_total_shifts(self, obj):
+        return self._get_summary(obj)["total_shifts"]
+
+    def get_shifts(self, obj):
+        return [s["shift"] for s in self._get_summary(obj)["shifts"] if s["shift"]]
+
+    def get_shift_summary(self, obj):
+        return self._get_summary(obj)
 
 
 class ProductSerializer(serializers.ModelSerializer):

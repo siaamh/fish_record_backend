@@ -238,9 +238,25 @@ class TestPartyShiftsAndFilters:
             date=date(2026, 12, 10),
         )
 
+        # Party list includes total_shifts / shifts and supports ?shift= filtering
+        plist = client.get("/api/v1/parties/", {"type": "seller"})
+        assert plist.status_code == 200
+        prows = {p["id"]: p for p in plist.json()["results"]}
+        assert prows[seller.pk]["total_shifts"] == 3
+        assert prows[seller.pk]["shifts"] == ["evening", "morning"]
+        assert prows[trading_ctx["other_seller"].pk]["total_shifts"] == 0
+        assert prows[trading_ctx["other_seller"].pk]["shifts"] == []
+
+        pfiltered = client.get("/api/v1/parties/", {"type": "seller", "shift": "evening"})
+        assert pfiltered.status_code == 200
+        assert [p["id"] for p in pfiltered.json()["results"]] == [seller.pk]
+        assert pfiltered.json()["results"][0]["total_shifts"] == 1
+
         # Party detail (seller)
         detail = client.get(f"/api/v1/parties/{seller.pk}/")
         assert detail.status_code == 200
+        assert detail.json()["total_shifts"] == 3
+        assert detail.json()["shifts"] == ["evening", "morning"]
         summary = detail.json()["shift_summary"]
         assert summary["total_shifts"] == 3
         assert summary["total_shift_names"] == 2
