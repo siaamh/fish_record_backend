@@ -16,11 +16,19 @@ from apps.core.pagination import StandardPageNumberPagination
 from apps.core.permissions import HasActiveSubscription, IsOrganizationOwner, IsOwnerOrManager
 from apps.tenants.models import AdditionalCost, OrganizationConfig
 
-from .models import Party, Sale, SavedSlip, ShiftCost, Transaction
+from .models import (
+    Party,
+    Sale,
+    SavedSlip,
+    ShiftCost,
+    Transaction,
+    build_additional_costs_breakdown,
+)
 from .serializers import (
     AdditionalCostSerializer,
     BulkShiftCostSerializer,
     OrganizationConfigSerializer,
+    PartyDetailSerializer,
     PartySerializer,
     SaleSerializer,
     SavedSlipSerializer,
@@ -49,6 +57,11 @@ class PartyViewSet(TenantQuerysetMixin, ModelViewSet):
     filter_backends = [filters.SearchFilter]
     search_fields = ["name", "phone"]
     http_method_names = ["get", "post", "patch", "head", "options"]
+
+    def get_serializer_class(self):
+        if self.action == "retrieve":
+            return PartyDetailSerializer
+        return PartySerializer
 
     def get_queryset(self):
         qs = super().get_queryset()
@@ -80,48 +93,61 @@ class PartyViewSet(TenantQuerysetMixin, ModelViewSet):
         entries = []
         date_from = request.query_params.get("date_from")
         date_to = request.query_params.get("date_to")
+        shift = request.query_params.get("shift")
 
-        # Sales where this party is the seller
+        # Sales where this party is the seller or buyer
         sales_qs = Sale.objects.filter(
             organization=party.organization,
-            seller=party,
             is_cancelled=False,
         ).select_related("product").order_by("sale_date", "created_at")
+
+        if party.type == Party.Type.SELLER:
+            sales_qs = sales_qs.filter(seller=party)
+        else:
+            sales_qs = sales_qs.filter(buyer=party)
 
         if date_from:
             sales_qs = sales_qs.filter(sale_date__gte=date_from)
         if date_to:
             sales_qs = sales_qs.filter(sale_date__lte=date_to)
+        if shift:
+            sales_qs = sales_qs.filter(shift=shift)
 
         for sale in sales_qs:
+            product_name = sale.product.name if sale.product_id else "—"
             entries.append({
                 "entry_type": "sale",
+                "sale_id": sale.pk,
                 "date": str(sale.sale_date),
-                "description": f"{sale.product.name} — {sale.quantity} kg",
+                "shift": sale.shift,
+                "quantity": str(sale.quantity),
+                "description": f"{product_name} — {sale.quantity} kg",
                 "amount": str(sale.total),
                 "running_balance": None,
             })
 
         # Payments for this party (Payment model added in a later deliverable)
-        try:
-            from apps.trading.models import Payment  # noqa: PLC0415
-            payments_qs = Payment.objects.filter(
-                organization=party.organization, party=party,
-            ).order_by("payment_date", "created_at")
-            if date_from:
-                payments_qs = payments_qs.filter(payment_date__gte=date_from)
-            if date_to:
-                payments_qs = payments_qs.filter(payment_date__lte=date_to)
-            for payment in payments_qs:
-                entries.append({
-                    "entry_type": "payment",
-                    "date": str(payment.payment_date),
-                    "description": payment.reference_note or str(_("পরিশোধ")),
-                    "amount": str(-abs(payment.amount)),
-                    "running_balance": None,
-                })
-        except Exception:
-            pass
+        if not shift:
+            try:
+                from apps.trading.models import Payment  # noqa: PLC0415
+                payments_qs = Payment.objects.filter(
+                    organization=party.organization, party=party,
+                ).order_by("payment_date", "created_at")
+                if date_from:
+                    payments_qs = payments_qs.filter(payment_date__gte=date_from)
+                if date_to:
+                    payments_qs = payments_qs.filter(payment_date__lte=date_to)
+                for payment in payments_qs:
+                    entries.append({
+                        "entry_type": "payment",
+                        "date": str(payment.payment_date),
+                        "shift": None,
+                        "description": payment.reference_note or str(_("পরিশোধ")),
+                        "amount": str(-abs(payment.amount)),
+                        "running_balance": None,
+                    })
+            except Exception:
+                pass
 
         entries.sort(key=lambda e: e["date"])
 
@@ -211,20 +237,12 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
     # Custom actions
     # ------------------------------------------------------------------
 
-    @action(detail=False, methods=["get"], url_path="seller-printout")
-    def seller_printout(self, request):
+    def _build_slip_data(self, request):
         """
-        GET /api/v1/sales/seller-printout/
+        Shared query, aggregation, and itemized additional cost builder for
+        seller-printout JSON, seller-printout-pdf, and save-slip.
 
-        Required params:
-          seller  — seller party ID
-          date    — YYYY-MM-DD
-
-        Optional filters (use one):
-          sale_ids   — comma-separated sale IDs, e.g. sale_ids=1,2,3
-                       Returns only those specific sales (must belong to seller+date).
-          time_from  — HH:MM  filter by created_at time range
-          time_to    — HH:MM  (used together with time_from)
+        Returns (data, sales, per_sale_costs, seller, date, shift) or a DRF Response on error.
         """
         seller_id = request.query_params.get("seller")
         date = request.query_params.get("date")
@@ -282,10 +300,9 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
         if time_to:
             sales = sales.filter(created_at__time__lte=time_to)
 
-        # Evaluate once — used for both serialization and aggregation
+        # Evaluate once — used for serialization, cost breakdown, and aggregation
         sales = list(sales)
-
-        sale_data = SellerPrintoutSaleSerializer(sales, many=True).data
+        slip_costs, per_sale_costs = build_additional_costs_breakdown(organization, sales)
 
         gross = sum((s.total for s in sales), Decimal("0"))
         commission = sum((s.commission for s in sales), Decimal("0"))
@@ -293,7 +310,8 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
         net = sum((s.net_to_seller for s in sales), Decimal("0"))
         qty = sum((s.quantity for s in sales), Decimal("0"))
 
-        return Response({
+        data = {
+            "organization": {"name": organization.name},
             "seller": {
                 "id": seller.pk,
                 "name": seller.name,
@@ -301,7 +319,23 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
             },
             "date": date,
             "shift": shift or "all",
-            "sales": sale_data,
+            "sales": [
+                {
+                    "id": s.pk,
+                    "buyer_name": s.buyer.name if s.buyer_id else "—",
+                    "product_name": s.product.name if s.product_id else "—",
+                    "shift": s.shift,
+                    "quantity": str(s.quantity),
+                    "price_per_kg": str(s.price_per_kg),
+                    "total": str(s.total),
+                    "commission": str(s.commission),
+                    "additional_costs_total": str(s.additional_costs_total),
+                    "additional_costs": per_sale_costs.get(s.pk, []),
+                    "net_to_seller": str(s.net_to_seller),
+                }
+                for s in sales
+            ],
+            "additional_costs": slip_costs,
             "totals": {
                 "gross_total": str(gross),
                 "commission_total": str(commission),
@@ -309,6 +343,43 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
                 "net_total": str(net),
                 "total_quantity_kg": str(qty),
             },
+        }
+        return data, sales, per_sale_costs, seller, date, (shift or "")
+
+    @action(detail=False, methods=["get"], url_path="seller-printout")
+    def seller_printout(self, request):
+        """
+        GET /api/v1/sales/seller-printout/
+
+        Required params:
+          seller  — seller party ID
+          date    — YYYY-MM-DD
+
+        Optional filters:
+          shift      — shift name
+          sale_ids   — comma-separated sale IDs, e.g. sale_ids=1,2,3
+                       Returns only those specific sales (must belong to seller+date).
+          time_from  — HH:MM  filter by created_at time range
+          time_to    — HH:MM  (used together with time_from)
+        """
+        result = self._build_slip_data(request)
+        if isinstance(result, Response):
+            return result
+        data, sales, per_sale_costs, _seller, _date, _shift = result
+
+        sale_data = SellerPrintoutSaleSerializer(
+            sales,
+            many=True,
+            context={"sale_additional_costs": per_sale_costs},
+        ).data
+
+        return Response({
+            "seller": data["seller"],
+            "date": data["date"],
+            "shift": data["shift"],
+            "sales": sale_data,
+            "additional_costs": data["additional_costs"],
+            "totals": data["totals"],
         })
 
     @action(detail=False, methods=["get"], url_path="seller-printout-pdf")
@@ -325,92 +396,10 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
 
         from .pdf import generate_seller_slip_pdf
 
-        # Reuse the same logic as seller_printout to build the data dict
-        seller_id = request.query_params.get("seller")
-        date = request.query_params.get("date")
-
-        errors = {}
-        if not seller_id:
-            errors["seller"] = _("এই ক্ষেত্রটি আবশ্যক।")
-        if not date:
-            errors["date"] = _("এই ক্ষেত্রটি আবশ্যক।")
-        if errors:
-            return Response(
-                {"error": {"code": "missing_params", "message": _("প্রয়োজনীয় প্যারামিটার নেই।"), "fields": errors}},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        organization = request.user.membership.organization
-
-        try:
-            seller = Party.objects.get(pk=seller_id, organization=organization, type=Party.Type.SELLER)
-        except Party.DoesNotExist:
-            return Response(
-                {"error": {"code": "not_found", "message": _("বিক্রেতা পাওয়া যায়নি।"), "fields": {}}},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-
-        sales = Sale.objects.filter(
-            organization=organization,
-            seller=seller,
-            sale_date=date,
-            is_cancelled=False,
-        ).select_related("buyer", "product").order_by("created_at")
-
-        shift = request.query_params.get("shift")
-        if shift:
-            sales = sales.filter(shift=shift)
-
-        sale_ids_param = request.query_params.get("sale_ids")
-        if sale_ids_param:
-            try:
-                id_list = [int(i.strip()) for i in sale_ids_param.split(",") if i.strip()]
-                sales = sales.filter(pk__in=id_list)
-            except ValueError:
-                pass
-
-        time_from = request.query_params.get("time_from")
-        time_to = request.query_params.get("time_to")
-        if time_from:
-            sales = sales.filter(created_at__time__gte=time_from)
-        if time_to:
-            sales = sales.filter(created_at__time__lte=time_to)
-
-        sales = list(sales)
-
-        gross = sum((s.total for s in sales), Decimal("0"))
-        commission = sum((s.commission for s in sales), Decimal("0"))
-        additional_costs = sum((s.additional_costs_total for s in sales), Decimal("0"))
-        net = sum((s.net_to_seller for s in sales), Decimal("0"))
-        qty = sum((s.quantity for s in sales), Decimal("0"))
-
-        data = {
-            "organization": {"name": organization.name},
-            "seller": {"id": seller.pk, "name": seller.name, "phone": seller.phone},
-            "date": date,
-            "shift": shift or "all",
-            "sales": [
-                {
-                    "buyer_name": s.buyer.name if s.buyer_id else "—",
-                    "product_name": s.product.name if s.product_id else "—",
-                    "shift": s.shift,
-                    "quantity": str(s.quantity),
-                    "price_per_kg": str(s.price_per_kg),
-                    "total": str(s.total),
-                    "commission": str(s.commission),
-                    "additional_costs_total": str(s.additional_costs_total),
-                    "net_to_seller": str(s.net_to_seller),
-                }
-                for s in sales
-            ],
-            "totals": {
-                "gross_total": str(gross),
-                "commission_total": str(commission),
-                "additional_costs_total": str(additional_costs),
-                "net_total": str(net),
-                "total_quantity_kg": str(qty),
-            },
-        }
+        result = self._build_slip_data(request)
+        if isinstance(result, Response):
+            return result
+        data, _sales, _per_sale_costs, seller, date, shift = result
 
         pdf_bytes = generate_seller_slip_pdf(data)
         filename = f"slip_{seller.name}_{date}{'_' + shift if shift else ''}.pdf"
@@ -419,35 +408,57 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
         response["Content-Disposition"] = f'attachment; filename="{filename}"'
         return response
 
+    @staticmethod
+    def _filter_sales_by_shifts(sales, raw_shift, raw_shifts):
+        """
+        Apply single, multi, or all-shifts filtering to a Sale queryset.
+
+        Returns (filtered_qs, shift_label).
+        """
+        if raw_shifts is not None:
+            cleaned = [str(s).strip() for s in raw_shifts if str(s).strip()]
+            if cleaned:
+                label = cleaned[0] if len(cleaned) == 1 else "all"
+                return sales.filter(shift__in=cleaned), label
+            return sales, "all"
+
+        shift_str = str(raw_shift).strip() if raw_shift is not None else ""
+        if shift_str and shift_str.lower() != "all":
+            return sales.filter(shift=shift_str), shift_str
+        return sales, "all"
+
     @action(detail=False, methods=["post"], url_path="bulk-commission-override")
     def bulk_commission_override(self, request):
 
         """
         POST /api/v1/sales/bulk-commission-override/
 
-        Overwrite commission on every non-cancelled sale for a given date + shift.
+        Overwrite commission on every non-cancelled sale for a given date
+        across one shift, multiple shifts, or all shifts together.
         Pass null to revert to org rate.
 
         Body:
           {
-            "date":               "YYYY-MM-DD",   required
-            "shift":              "সকাল",          required
-            "commission_override": "500.00",       flat amount  (one of these)
-            "commission_rate":     "7.50"          percentage % (one of these)
+            "date":               "YYYY-MM-DD",        required
+            "shift":              "সকাল" | "all",      optional (omit/"all" for all shifts)
+            "shifts":             ["সকাল", "বিকাল"],   optional (multiple specific shifts)
+            "commission_override": "500.00",           flat amount  (one of these)
+            "commission_rate":     "7.50"              percentage % (one of these)
           }
 
         Send commission_override=null AND omit commission_rate to revert to org rate.
         """
         date = request.data.get("date")
-        shift = request.data.get("shift")
+        raw_shift = request.data.get("shift")
+        raw_shifts = request.data.get("shifts")
         commission_value = request.data.get("commission_override", "__missing__")
         commission_rate_value = request.data.get("commission_rate")  # optional %
 
         errors = {}
         if not date:
             errors["date"] = _("এই ক্ষেত্রটি আবশ্যক।")
-        if not shift:
-            errors["shift"] = _("এই ক্ষেত্রটি আবশ্যক।")
+        if raw_shifts is not None and not isinstance(raw_shifts, list):
+            errors["shifts"] = _("shifts অবশ্যই একটি তালিকা হতে হবে।")
         if commission_value == "__missing__" and commission_rate_value is None:
             errors["commission_override"] = _("commission_override অথবা commission_rate প্রয়োজন।")
         if errors:
@@ -456,7 +467,9 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        from decimal import Decimal, InvalidOperation
+        from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+
+        from django.db import transaction as db_transaction
 
         # Parse flat override
         override = None
@@ -493,9 +506,9 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
         sales = Sale.objects.filter(
             organization=organization,
             sale_date=date,
-            shift=shift,
             is_cancelled=False,
         )
+        sales, shift_label = self._filter_sales_by_shifts(sales, raw_shift, raw_shifts)
 
         count = sales.count()
         if count == 0:
@@ -505,7 +518,6 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
             )
 
         # Update commission_override in bulk, then recompute each sale's financials
-        from decimal import ROUND_HALF_UP
         sales_list = list(sales.select_related("organization__config", "product"))
         updated = []
 
@@ -517,7 +529,7 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
                 sale.compute_financials()
                 updated.append(sale)
         elif override is not None:
-            # Flat total mode — split 500 equally across all sales in the shift
+            # Flat total mode — split equally across all matched sales
             per_sale = (override / Decimal(count)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             # Give any rounding remainder to the last sale
             remainder = override - (per_sale * count)
@@ -532,29 +544,29 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
                 sale.compute_financials()
                 updated.append(sale)
 
-        Sale.objects.bulk_update(
-            updated,
-            ["commission_override", "commission", "net_to_seller", "additional_costs_total", "total"],
-        )
+        with db_transaction.atomic():
+            Sale.objects.bulk_update(
+                updated,
+                ["commission_override", "commission", "net_to_seller", "additional_costs_total", "total"],
+            )
 
-        # Sync transaction entries for updated sales
-        for sale in updated:
-            if sale.seller_id:
-                Sale.objects.filter(pk=sale.pk)  # already saved via bulk_update
-                from apps.trading.models import Transaction as Txn
-                Txn.objects.filter(
-                    sale=sale, party_id=sale.seller_id, entry_type=Txn.EntryType.SALE
-                ).update(amount=sale.net_to_seller)
-            if sale.buyer_id:
-                from apps.trading.models import Transaction as Txn
-                Txn.objects.filter(
-                    sale=sale, party_id=sale.buyer_id, entry_type=Txn.EntryType.SALE
-                ).update(amount=sale.total)
+            # Sync transaction entries for updated sales
+            for sale in updated:
+                if sale.seller_id:
+                    Transaction.objects.filter(
+                        sale=sale, party_id=sale.seller_id, entry_type=Transaction.EntryType.SALE
+                    ).update(amount=sale.net_to_seller)
+                if sale.buyer_id:
+                    Transaction.objects.filter(
+                        sale=sale, party_id=sale.buyer_id, entry_type=Transaction.EntryType.SALE
+                    ).update(amount=sale.total)
 
+        updated_shifts = sorted({s.shift for s in updated if s.shift})
         return Response({
             "updated_count": count,
             "date": date,
-            "shift": shift,
+            "shift": shift_label,
+            "shifts": updated_shifts,
             "mode": "percentage" if use_rate else ("flat" if override is not None else "auto"),
             "commission_rate": str(rate_value) if use_rate else None,
             "commission_override": str(override) if (override is not None and not use_rate) else None,
@@ -566,19 +578,25 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
         """
         POST /api/v1/sales/bulk-add-shift-costs/
 
-        Add one or more named costs to a date+shift batch.
-        Each cost is split equally across all non-cancelled sales in that batch.
+        Add one or more named costs to a single shift, multiple shifts,
+        or all shifts on a date.
 
         Body:
         {
           "date": "2026-12-10",
-          "shift": "সকাল",
+          "shift": "সকাল" | "all",          // optional (omit/"all" for all shifts)
+          "shifts": ["সকাল", "বিকাল"],       // optional (multiple specific shifts)
+          "apply_mode": "split_all",         // "split_all" (default) | "per_shift"
           "costs": [
             {"name": "শ্রমিক মজুরি", "amount": "300.00"},
             {"name": "পরিবহন",       "amount": "200.00"}
           ]
         }
         """
+        from decimal import ROUND_HALF_UP
+
+        from django.db import transaction as db_transaction
+
         organization = request.user.membership.organization
 
         serializer = BulkShiftCostSerializer(data=request.data)
@@ -589,57 +607,96 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
             )
 
         date = serializer.validated_data["date"]
-        shift = serializer.validated_data["shift"]
+        raw_shift = serializer.validated_data.get("shift")
+        raw_shifts = serializer.validated_data.get("shifts")
+        apply_mode = serializer.validated_data.get("apply_mode", "split_all")
         costs_data = serializer.validated_data["costs"]
 
         sales = Sale.objects.filter(
             organization=organization,
             sale_date=date,
-            shift=shift,
             is_cancelled=False,
-        )
-        if not sales.exists():
+        ).exclude(shift="")
+        sales, shift_label = self._filter_sales_by_shifts(sales, raw_shift, raw_shifts)
+
+        sales_list = list(sales.select_related("organization__config", "product"))
+        if not sales_list:
             return Response(
                 {"error": {"code": "not_found", "message": _("এই তারিখ ও শিফটে কোনো বিক্রয় পাওয়া যায়নি।"), "fields": {}}},
                 status=status.HTTP_404_NOT_FOUND,
             )
 
-        # Create ShiftCost entries
+        # Count sales per target shift in deterministic order
+        shift_counts = {}
+        for sale in sales_list:
+            shift_counts[sale.shift] = shift_counts.get(sale.shift, 0) + 1
+        target_shifts = sorted(shift_counts.keys())
+        total_sales_count = len(sales_list)
+
         created_costs = []
-        for cost_data in costs_data:
-            sc = ShiftCost.objects.create(
-                organization=organization,
-                date=date,
-                shift=shift,
-                name=cost_data["name"],
-                amount=cost_data["amount"],
-                created_by=request.user,
+        with db_transaction.atomic():
+            for cost_data in costs_data:
+                cost_name = cost_data["name"]
+                cost_amount = Decimal(str(cost_data["amount"])).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+
+                if apply_mode == "per_shift":
+                    for sh in target_shifts:
+                        sc = ShiftCost.objects.create(
+                            organization=organization,
+                            date=date,
+                            shift=sh,
+                            name=cost_name,
+                            amount=cost_amount,
+                            created_by=request.user,
+                        )
+                        created_costs.append(sc)
+                else:
+                    # split_all: distribute proportionally by sale count so total matches
+                    # cost_amount exactly and every sale across all shifts gets an equal share
+                    allocated = Decimal("0")
+                    for idx, sh in enumerate(target_shifts):
+                        if idx == len(target_shifts) - 1:
+                            sh_amount = cost_amount - allocated
+                        else:
+                            sh_amount = (
+                                cost_amount * Decimal(shift_counts[sh]) / Decimal(total_sales_count)
+                            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                            allocated += sh_amount
+                        sc = ShiftCost.objects.create(
+                            organization=organization,
+                            date=date,
+                            shift=sh,
+                            name=cost_name,
+                            amount=sh_amount,
+                            created_by=request.user,
+                        )
+                        created_costs.append(sc)
+
+            # Recompute financials for all affected sales
+            for sale in sales_list:
+                sale.compute_financials()
+
+            Sale.objects.bulk_update(
+                sales_list,
+                ["additional_costs_total", "net_to_seller", "commission", "total"],
             )
-            created_costs.append(sc)
 
-        # Recompute financials for all sales in the batch
-        updated = []
-        for sale in sales.select_related("organization__config", "product"):
-            sale.compute_financials()
-            updated.append(sale)
-
-        Sale.objects.bulk_update(
-            updated,
-            ["additional_costs_total", "net_to_seller", "commission", "total"],
-        )
-
-        # Update transaction entries
-        for sale in updated:
-            if sale.seller_id:
-                Transaction.objects.filter(
-                    sale=sale, party_id=sale.seller_id,
-                    entry_type=Transaction.EntryType.SALE
-                ).update(amount=sale.net_to_seller)
+            # Update transaction entries
+            for sale in sales_list:
+                if sale.seller_id:
+                    Transaction.objects.filter(
+                        sale=sale, party_id=sale.seller_id,
+                        entry_type=Transaction.EntryType.SALE,
+                    ).update(amount=sale.net_to_seller)
 
         return Response({
             "date": str(date),
-            "shift": shift,
-            "sales_updated": len(updated),
+            "shift": shift_label,
+            "shifts": target_shifts,
+            "apply_mode": apply_mode,
+            "sales_updated": len(sales_list),
             "costs_added": ShiftCostSerializer(created_costs, many=True).data,
         }, status=status.HTTP_201_CREATED)
 
@@ -669,97 +726,16 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
     def _build_slip_pdf(self, request):
         """
         Shared builder for PDF generation endpoints.
-        Returns (pdf_bytes, seller, date, shift) or a Response on error.
+        Returns (pdf_bytes, data, seller, date, shift) or a Response on error.
         """
-        seller_id = request.query_params.get("seller")
-        date = request.query_params.get("date")
-
-        errors = {}
-        if not seller_id:
-            errors["seller"] = _("এই ক্ষেত্রটি আবশ্যক।")
-        if not date:
-            errors["date"] = _("এই ক্ষেত্রটি আবশ্যক।")
-        if errors:
-            return Response(
-                {"error": {"code": "missing_params", "message": _("প্রয়োজনীয় প্যারামিটার নেই।"), "fields": errors}},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
-        organization = request.user.membership.organization
-
-        try:
-            seller = Party.objects.get(pk=seller_id, organization=organization, type=Party.Type.SELLER)
-        except Party.DoesNotExist:
-            return Response(
-                {"error": {"code": "not_found", "message": _("বিক্রেতা পাওয়া যায়নি।"), "fields": {}}},
-                status=status.HTTP_404_NOT_FOUND,
-            )
-
-        sales = Sale.objects.filter(
-            organization=organization,
-            seller=seller,
-            sale_date=date,
-            is_cancelled=False,
-        ).select_related("buyer", "product").order_by("created_at")
-
-        shift = request.query_params.get("shift")
-        if shift:
-            sales = sales.filter(shift=shift)
-
-        sale_ids_param = request.query_params.get("sale_ids")
-        if sale_ids_param:
-            try:
-                id_list = [int(i.strip()) for i in sale_ids_param.split(",") if i.strip()]
-                sales = sales.filter(pk__in=id_list)
-            except ValueError:
-                pass
-
-        time_from = request.query_params.get("time_from")
-        time_to = request.query_params.get("time_to")
-        if time_from:
-            sales = sales.filter(created_at__time__gte=time_from)
-        if time_to:
-            sales = sales.filter(created_at__time__lte=time_to)
-
-        sales = list(sales)
-
-        gross = sum((s.total for s in sales), Decimal("0"))
-        commission = sum((s.commission for s in sales), Decimal("0"))
-        additional_costs = sum((s.additional_costs_total for s in sales), Decimal("0"))
-        net = sum((s.net_to_seller for s in sales), Decimal("0"))
-        qty = sum((s.quantity for s in sales), Decimal("0"))
-
-        data = {
-            "organization": {"name": organization.name},
-            "seller": {"id": seller.pk, "name": seller.name, "phone": seller.phone},
-            "date": date,
-            "shift": shift or "all",
-            "sales": [
-                {
-                    "buyer_name": s.buyer.name if s.buyer_id else "—",
-                    "product_name": s.product.name if s.product_id else "—",
-                    "shift": s.shift,
-                    "quantity": str(s.quantity),
-                    "price_per_kg": str(s.price_per_kg),
-                    "total": str(s.total),
-                    "commission": str(s.commission),
-                    "additional_costs_total": str(s.additional_costs_total),
-                    "net_to_seller": str(s.net_to_seller),
-                }
-                for s in sales
-            ],
-            "totals": {
-                "gross_total": str(gross),
-                "commission_total": str(commission),
-                "additional_costs_total": str(additional_costs),
-                "net_total": str(net),
-                "total_quantity_kg": str(qty),
-            },
-        }
+        result = self._build_slip_data(request)
+        if isinstance(result, Response):
+            return result
+        data, _sales, _per_sale_costs, seller, date, shift = result
 
         from .pdf import generate_seller_slip_pdf
         pdf_bytes = generate_seller_slip_pdf(data)
-        return pdf_bytes, seller, date, (shift or "")
+        return pdf_bytes, data, seller, date, shift
 
     @action(detail=False, methods=["post"], url_path="save-slip")
     def save_slip(self, request):
@@ -771,10 +747,9 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
         result = self._build_slip_pdf(request)
         if isinstance(result, Response):
             return result
-        pdf_bytes, seller, date, shift = result
+        pdf_bytes, data, seller, date, shift = result
 
         organization = request.user.membership.organization
-
 
         from django.core.files.base import ContentFile
 
@@ -784,6 +759,7 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
             seller=seller,
             date=date,
             shift=shift,
+            additional_costs_breakdown=data["additional_costs"],
             created_by=request.user,
         )
         slip.file.save(filename, ContentFile(pdf_bytes), save=False)
@@ -909,6 +885,10 @@ class TransactionViewSet(TenantQuerysetMixin, ModelViewSet):
         date_to = params.get("date_to")
         if date_to:
             qs = qs.filter(date__lte=date_to)
+
+        shift = params.get("shift")
+        if shift:
+            qs = qs.filter(sale__shift=shift)
 
         return qs.order_by("date", "created_at")
 

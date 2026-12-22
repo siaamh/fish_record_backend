@@ -2,7 +2,15 @@
 from rest_framework import serializers
 
 from apps.tenants.models import AdditionalCost, OrganizationConfig
-from .models import Party, Product, Sale, SavedSlip, ShiftCost, Transaction
+from .models import (
+    Party,
+    Product,
+    Sale,
+    SavedSlip,
+    ShiftCost,
+    Transaction,
+    build_party_shift_summary,
+)
 
 
 class PartySerializer(serializers.ModelSerializer):
@@ -20,6 +28,25 @@ class PartySerializer(serializers.ModelSerializer):
             "created_at",
         ]
         read_only_fields = ["id", "credit", "debit", "created_at"]
+
+
+class PartyDetailSerializer(PartySerializer):
+    shift_summary = serializers.SerializerMethodField()
+
+    class Meta(PartySerializer.Meta):
+        fields = [*PartySerializer.Meta.fields, "shift_summary"]
+        read_only_fields = [*PartySerializer.Meta.read_only_fields, "shift_summary"]
+
+    def get_shift_summary(self, obj):
+        request = self.context.get("request")
+        date_from = None
+        date_to = None
+        shift = None
+        if request is not None:
+            date_from = request.query_params.get("date_from")
+            date_to = request.query_params.get("date_to")
+            shift = request.query_params.get("shift")
+        return build_party_shift_summary(obj, date_from=date_from, date_to=date_to, shift=shift)
 
 
 class ProductSerializer(serializers.ModelSerializer):
@@ -186,6 +213,7 @@ class SaleSerializer(serializers.ModelSerializer):
 class SellerPrintoutSaleSerializer(serializers.ModelSerializer):
     buyer_name = serializers.CharField(source="buyer.name", read_only=True)
     product_name = serializers.CharField(source="product.name", read_only=True)
+    additional_costs = serializers.SerializerMethodField()
 
     class Meta:
         model = Sale
@@ -199,8 +227,12 @@ class SellerPrintoutSaleSerializer(serializers.ModelSerializer):
             "total",
             "commission",
             "additional_costs_total",
+            "additional_costs",
             "net_to_seller",
         ]
+
+    def get_additional_costs(self, obj):
+        return self.context.get("sale_additional_costs", {}).get(obj.pk, [])
 
 
 class SellerPrintoutSerializer(serializers.Serializer):
@@ -235,6 +267,7 @@ class SellerPrintoutSerializer(serializers.Serializer):
 class TransactionSerializer(serializers.ModelSerializer):
     party_name = serializers.CharField(source="party.name", read_only=True)
     party_type = serializers.CharField(source="party.type", read_only=True)
+    shift = serializers.SerializerMethodField()
     running_balance = serializers.SerializerMethodField()
 
     class Meta:
@@ -251,6 +284,7 @@ class TransactionSerializer(serializers.ModelSerializer):
             "reference_note",
             "payment_method",
             "sale",
+            "shift",
             "created_by",
             "created_at",
             "running_balance",
@@ -260,6 +294,7 @@ class TransactionSerializer(serializers.ModelSerializer):
             "party_name",
             "party_type",
             "sale",
+            "shift",
             "created_by",
             "created_at",
             "running_balance",
@@ -268,6 +303,9 @@ class TransactionSerializer(serializers.ModelSerializer):
             "party": {"required": False},  # injected from URL in create
             "date": {"required": False},
         }
+
+    def get_shift(self, obj):
+        return obj.sale.shift if obj.sale_id else None
 
     def get_running_balance(self, obj):
         # Injected by the view when listing — None on individual retrieve
@@ -338,7 +376,18 @@ class ShiftCostSerializer(serializers.ModelSerializer):
 class BulkShiftCostSerializer(serializers.Serializer):
     """For POST /api/v1/sales/bulk-add-shift-costs/"""
     date = serializers.DateField()
-    shift = serializers.CharField(max_length=100)
+    shift = serializers.CharField(
+        max_length=100, required=False, allow_blank=True, allow_null=True
+    )
+    shifts = serializers.ListField(
+        child=serializers.CharField(max_length=100, allow_blank=False),
+        required=False,
+    )
+    apply_mode = serializers.ChoiceField(
+        choices=["split_all", "per_shift"],
+        default="split_all",
+        required=False,
+    )
     costs = ShiftCostSerializer(many=True)
 
 
@@ -349,11 +398,29 @@ class BulkShiftCostSerializer(serializers.Serializer):
 class SavedSlipSerializer(serializers.ModelSerializer):
     seller_name = serializers.CharField(source="seller.name", read_only=True)
     file_url = serializers.SerializerMethodField()
+    additional_costs = serializers.JSONField(source="additional_costs_breakdown", read_only=True)
 
     class Meta:
         model = SavedSlip
-        fields = ["id", "seller", "seller_name", "date", "shift", "file_url", "created_by", "created_at"]
-        read_only_fields = ["id", "seller_name", "file_url", "created_by", "created_at"]
+        fields = [
+            "id",
+            "seller",
+            "seller_name",
+            "date",
+            "shift",
+            "file_url",
+            "additional_costs",
+            "created_by",
+            "created_at",
+        ]
+        read_only_fields = [
+            "id",
+            "seller_name",
+            "file_url",
+            "additional_costs",
+            "created_by",
+            "created_at",
+        ]
 
     def get_file_url(self, obj):
         request = self.context.get("request")

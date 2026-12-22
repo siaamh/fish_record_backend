@@ -146,6 +146,52 @@ def generate_seller_slip_pdf(data: dict) -> bytes:
     elements.append(sales_table)
     elements.append(Spacer(1, 4 * mm))
 
+    # ---- Additional Costs Breakdown ----
+    additional_costs = data.get("additional_costs", [])
+    if additional_costs:
+        elements.append(HRFlowable(width="100%", thickness=0.5, color=colors.grey))
+        elements.append(Spacer(1, 2 * mm))
+        elements.append(Paragraph("Additional Costs Details", label_style))
+        elements.append(Spacer(1, 2 * mm))
+
+        cost_table_data = [["#", "Cost Name", "Type / Detail", "Amount"]]
+        for i, cost in enumerate(additional_costs, start=1):
+            cost_type = cost.get("cost_type", "")
+            if cost_type == "percentage":
+                detail = f"{cost.get('rate', '0')}% x {cost.get('sales_count', 1)} sale(s)"
+            elif cost_type == "flat":
+                detail = f"Flat {cost.get('rate', '0')} x {cost.get('sales_count', 1)} sale(s)"
+            else:
+                batch_count = cost.get("batch_sales_count") or 1
+                detail = (
+                    f"Shift {cost.get('total_cost_amount', '0')} / {batch_count}"
+                    f" x {cost.get('sales_count', 1)}"
+                )
+            cost_table_data.append([
+                str(i),
+                cost.get("name", "-"),
+                detail,
+                str(cost.get("amount", "0")),
+            ])
+
+        cost_table = Table(cost_table_data, colWidths=[8 * mm, 47 * mm, 47 * mm, 25 * mm], repeatRows=1)
+        cost_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#495057")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
+            ("ALIGN", (0, 0), (0, -1), "CENTER"),
+            ("ALIGN", (1, 1), (2, -1), "LEFT"),
+            ("ALIGN", (3, 0), (3, -1), "RIGHT"),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+            ("TOPPADDING", (0, 0), (-1, -1), 2.5),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f4f4f4")]),
+            ("GRID", (0, 0), (-1, -1), 0.3, colors.grey),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ]))
+        elements.append(cost_table)
+        elements.append(Spacer(1, 4 * mm))
+
     # ---- Totals ----
     totals = data.get("totals", {})
     elements.append(HRFlowable(width="100%", thickness=0.5, color=colors.grey))

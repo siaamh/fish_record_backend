@@ -366,6 +366,9 @@ class SavedSlip(TimeStampedModel):
     date = models.DateField(_("তারিখ"), db_index=True)
     shift = models.CharField(_("শিফট"), max_length=100, blank=True)
     file = models.FileField(_("PDF ফাইল"), upload_to="slips/%Y/%m/")
+    additional_costs_breakdown = models.JSONField(
+        _("অতিরিক্ত খরচের বিবরণ"), default=list, blank=True
+    )
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -451,3 +454,251 @@ class Transaction(TimeStampedModel):
 
     def __str__(self) -> str:
         return f"{self.party.name} | {self.entry_type} | {self.amount} | {self.date}"
+
+
+def build_additional_costs_breakdown(organization, sales):
+    """
+    Build itemized additional cost details for a list of sales.
+
+    Returns a tuple:
+      (slip_costs, per_sale_costs)
+        - slip_costs: list of dicts, one per distinct org AdditionalCost or
+          ShiftCost applied across the given sales, with aggregated `amount`.
+        - per_sale_costs: dict mapping sale.pk -> list of cost detail dicts.
+    """
+    if not sales:
+        return [], {}
+
+    from apps.tenants.models import AdditionalCost
+
+    org_costs = list(
+        AdditionalCost.objects.filter(organization=organization, is_active=True).order_by(
+            "name", "id"
+        )
+    )
+
+    batches = {(s.sale_date, s.shift) for s in sales if s.sale_date and s.shift}
+    shift_costs_by_batch = {}
+    batch_counts = {}
+
+    if batches:
+        dates = {d for d, _ in batches}
+        shifts = {sh for _, sh in batches}
+
+        for sc in ShiftCost.objects.filter(
+            organization=organization,
+            date__in=dates,
+            shift__in=shifts,
+        ).order_by("date", "shift", "name", "id"):
+            key = (sc.date, sc.shift)
+            if key in batches:
+                shift_costs_by_batch.setdefault(key, []).append(sc)
+
+        for row in (
+            Sale.objects.filter(
+                organization=organization,
+                sale_date__in=dates,
+                shift__in=shifts,
+                is_cancelled=False,
+            )
+            .values("sale_date", "shift")
+            .annotate(count=models.Count("id"))
+        ):
+            key = (row["sale_date"], row["shift"])
+            if key in batches:
+                batch_counts[key] = row["count"]
+
+    slip_map = {}
+    per_sale = {}
+
+    for sale in sales:
+        sale_items = []
+
+        for cost in org_costs:
+            if cost.cost_type == AdditionalCost.CostType.PERCENTAGE:
+                amt = (sale.total * cost.amount / Decimal("100")).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                per_sale_amt = None
+            else:
+                amt = cost.amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                per_sale_amt = amt
+
+            sale_items.append({
+                "source": "organization",
+                "id": cost.pk,
+                "name": cost.name,
+                "cost_type": cost.cost_type,
+                "rate": str(cost.amount),
+                "shift": None,
+                "date": None,
+                "batch_sales_count": None,
+                "total_cost_amount": None,
+                "per_sale_amount": str(per_sale_amt) if per_sale_amt is not None else None,
+                "amount": str(amt),
+            })
+
+            map_key = ("organization", cost.pk)
+            if map_key not in slip_map:
+                slip_map[map_key] = {
+                    "source": "organization",
+                    "id": cost.pk,
+                    "name": cost.name,
+                    "cost_type": cost.cost_type,
+                    "rate": str(cost.amount),
+                    "shift": None,
+                    "date": None,
+                    "batch_sales_count": None,
+                    "total_cost_amount": None,
+                    "per_sale_amount": str(per_sale_amt) if per_sale_amt is not None else None,
+                    "sales_count": 0,
+                    "_amount": Decimal("0"),
+                }
+            slip_map[map_key]["sales_count"] += 1
+            slip_map[map_key]["_amount"] += amt
+
+        if sale.sale_date and sale.shift:
+            batch_key = (sale.sale_date, sale.shift)
+            sale_count = batch_counts.get(batch_key, 0) or 1
+            for sc in shift_costs_by_batch.get(batch_key, []):
+                per_sale_amt = (sc.amount / Decimal(sale_count)).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+
+                sale_items.append({
+                    "source": "shift",
+                    "id": sc.pk,
+                    "name": sc.name,
+                    "cost_type": "shift",
+                    "rate": None,
+                    "shift": sc.shift,
+                    "date": str(sc.date),
+                    "batch_sales_count": sale_count,
+                    "total_cost_amount": str(sc.amount),
+                    "per_sale_amount": str(per_sale_amt),
+                    "amount": str(per_sale_amt),
+                })
+
+                map_key = ("shift", sc.pk)
+                if map_key not in slip_map:
+                    slip_map[map_key] = {
+                        "source": "shift",
+                        "id": sc.pk,
+                        "name": sc.name,
+                        "cost_type": "shift",
+                        "rate": None,
+                        "shift": sc.shift,
+                        "date": str(sc.date),
+                        "batch_sales_count": sale_count,
+                        "total_cost_amount": str(sc.amount),
+                        "per_sale_amount": str(per_sale_amt),
+                        "sales_count": 0,
+                        "_amount": Decimal("0"),
+                    }
+                slip_map[map_key]["sales_count"] += 1
+                slip_map[map_key]["_amount"] += per_sale_amt
+
+        per_sale[sale.pk] = sale_items
+
+    slip_costs = []
+    for entry in slip_map.values():
+        amount_total = entry.pop("_amount")
+        entry["amount"] = str(amount_total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        slip_costs.append(entry)
+
+    return slip_costs, per_sale
+
+
+def build_party_shift_summary(party, date_from=None, date_to=None, shift=None):
+    """
+    Aggregate non-cancelled sales for a party (seller or buyer) by shift and date.
+    """
+    qs = Sale.objects.filter(organization=party.organization, is_cancelled=False)
+    qs = qs.filter(seller=party) if party.type == Party.Type.SELLER else qs.filter(buyer=party)
+
+    if date_from:
+        qs = qs.filter(sale_date__gte=date_from)
+    if date_to:
+        qs = qs.filter(sale_date__lte=date_to)
+    if shift:
+        qs = qs.filter(shift=shift)
+
+    rows = (
+        qs.values("sale_date", "shift")
+        .annotate(
+            sales_count=models.Count("id"),
+            total_quantity_kg=models.Sum("quantity"),
+            total_amount=models.Sum("total"),
+        )
+        .order_by("-sale_date", "shift")
+    )
+
+    shift_batches = []
+    by_shift = {}
+    total_shifts = 0
+    total_sales = 0
+    total_qty = Decimal("0")
+    total_amount = Decimal("0")
+
+    for row in rows:
+        sale_date = row["sale_date"]
+        shift_name = row["shift"] or ""
+        sales_count = row["sales_count"] or 0
+        qty = row["total_quantity_kg"] or Decimal("0")
+        amount = row["total_amount"] or Decimal("0")
+
+        shift_batches.append({
+            "date": str(sale_date),
+            "shift": shift_name,
+            "sales_count": sales_count,
+            "total_quantity_kg": str(qty.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)),
+            "total_amount": str(amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+        })
+
+        if shift_name:
+            total_shifts += 1
+
+        total_sales += sales_count
+        total_qty += qty
+        total_amount += amount
+
+        bucket = by_shift.setdefault(
+            shift_name,
+            {
+                "shift": shift_name,
+                "sales_count": 0,
+                "_dates": set(),
+                "_qty": Decimal("0"),
+                "_amount": Decimal("0"),
+            },
+        )
+        bucket["sales_count"] += sales_count
+        bucket["_dates"].add(sale_date)
+        bucket["_qty"] += qty
+        bucket["_amount"] += amount
+
+    shifts_list = []
+    for bucket in sorted(by_shift.values(), key=lambda b: (b["shift"] == "", b["shift"])):
+        shifts_list.append({
+            "shift": bucket["shift"],
+            "sales_count": bucket["sales_count"],
+            "dates_count": len(bucket["_dates"]),
+            "total_quantity_kg": str(
+                bucket["_qty"].quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+            ),
+            "total_amount": str(
+                bucket["_amount"].quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            ),
+        })
+
+    non_blank_shift_names = sum(1 for name in by_shift if name)
+
+    return {
+        "total_shifts": total_shifts,
+        "total_shift_names": non_blank_shift_names,
+        "total_sales": total_sales,
+        "total_quantity_kg": str(total_qty.quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)),
+        "total_amount": str(total_amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+        "shifts": shifts_list,
+        "shift_batches": shift_batches,
+    }

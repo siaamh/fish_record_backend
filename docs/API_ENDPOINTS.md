@@ -249,9 +249,54 @@ Response `201 Created`: Party object
 
 ---
 
+### GET `/api/v1/parties/{id}/`
+
+Returns the party object plus a `shift_summary` showing how many shifts/batches of product were sold for this party (works for both sellers and buyers, excluding cancelled sales).
+
+**Optional query parameters:** `date_from`, `date_to`, `shift` — filter the `shift_summary` breakdown.
+
+```json
+{
+  "id": 1,
+  "type": "seller",
+  "name": "আব্দুর রহিম",
+  "phone": "01711000000",
+  "address": "ঢাকা",
+  "credit": "1500.00",
+  "debit": "0.00",
+  "is_active": true,
+  "created_at": "2026-01-01T10:00:00+06:00",
+  "shift_summary": {
+    "total_shifts": 3,
+    "total_shift_names": 2,
+    "total_sales": 7,
+    "total_quantity_kg": "245.500",
+    "total_amount": "122750.00",
+    "shifts": [
+      {
+        "shift": "সকাল",
+        "sales_count": 5,
+        "dates_count": 2,
+        "total_quantity_kg": "180.500",
+        "total_amount": "90250.00"
+      }
+    ],
+    "shift_batches": [
+      {
+        "date": "2026-12-10",
+        "shift": "সকাল",
+        "sales_count": 3,
+        "total_quantity_kg": "120.000",
+        "total_amount": "60000.00"
+      }
+    ]
+  }
+}
+```
+
 ### GET `/api/v1/parties/{id}/ledger/`
 
-Returns all sales and payments for the party in reverse chronological order.
+Returns all sales and payments for the party (seller or buyer).
 
 **Query parameters:**
 
@@ -259,6 +304,7 @@ Returns all sales and payments for the party in reverse chronological order.
 |-------|------|-------------|
 | `date_from` | `YYYY-MM-DD` | Start of date range |
 | `date_to` | `YYYY-MM-DD` | End of date range |
+| `shift` | string | Filter sales by exact shift name |
 | `page` | int | Page number |
 
 Response `200 OK`:
@@ -383,6 +429,7 @@ Response `200 OK`: Config object
 | `product` | int | Filter by product ID |
 | `date_from` | `YYYY-MM-DD` | Start of sale date range |
 | `date_to` | `YYYY-MM-DD` | End of sale date range |
+| `shift` | string | Filter by exact shift name |
 | `is_cancelled` | `true` \| `false` | Include/exclude cancelled sales |
 | `page` | int | Page number |
 
@@ -470,15 +517,20 @@ Response `200 OK`: Updated Sale object with `is_cancelled: true`
 
 ### POST `/api/v1/sales/bulk-commission-override/`
 
-Overwrites the commission on **all non-cancelled sales** for a given `date` + `shift` combination in one call.
+Overwrites the commission on **all non-cancelled sales** for a given `date` across a **single shift**, **multiple shifts**, or **all shifts together** in one call.
+
+**Shift selection (optional):**
+- Single shift: `"shift": "সকাল"`
+- All shifts on that date: omit `shift`, or pass `"shift": "all"` / `null` / `""`
+- Specific multiple shifts: `"shifts": ["সকাল", "বিকাল"]`
 
 **Three modes:**
 
-**1. Flat amount** — deducts the total amount split equally across all sales in that shift:
+**1. Flat amount** — deducts the total amount split equally across all matched sales:
 ```json
 {
   "date": "2026-12-10",
-  "shift": "সকাল",
+  "shift": "all",
   "commission_override": "500.00"
 }
 ```
@@ -488,7 +540,7 @@ Overwrites the commission on **all non-cancelled sales** for a given `date` + `s
 ```json
 {
   "date": "2026-12-10",
-  "shift": "সকাল",
+  "shifts": ["সকাল", "বিকাল"],
   "commission_rate": "7.50"
 }
 ```
@@ -510,7 +562,8 @@ Response `200 OK`:
 {
   "updated_count": 3,
   "date": "2026-12-10",
-  "shift": "সকাল",
+  "shift": "all",
+  "shifts": ["বিকাল", "সকাল"],
   "mode": "percentage",
   "commission_rate": "7.50",
   "commission_override": null,
@@ -520,43 +573,54 @@ Response `200 OK`:
 
 `mode` values: `flat`, `percentage`, `auto` (reverted to org rate)
 
-Error `404` if no sales found for that date + shift.
+Error `404` if no matching sales found.
 
 ---
 
 ### POST `/api/v1/sales/bulk-add-shift-costs/`
 
-Add one or more named costs to a specific date + shift batch. Each cost's total amount is split equally across all non-cancelled sales in that batch. `additional_costs_total` and `net_to_seller` on each sale are recomputed automatically.
+Add one or more named costs to a **single shift**, **multiple shifts**, or **all shifts** on a date. `additional_costs_total` and `net_to_seller` on each affected sale are recomputed automatically.
+
+**Shift selection (optional):**
+- Single shift: `"shift": "সকাল"`
+- All named shifts on that date: omit `shift`, or pass `"shift": "all"` / `null` / `""`
+- Specific multiple shifts: `"shifts": ["সকাল", "বিকাল"]`
+
+**`apply_mode` (optional, default `"split_all"`):**
+- `"split_all"`: distributes each cost proportionally by sale count across all target shifts so the total added equals `amount` and every sale gets an equal share (rounding remainder goes to the last shift).
+- `"per_shift"`: applies the full `amount` to **each** target shift individually.
 
 Request:
 ```json
 {
   "date": "2026-12-10",
-  "shift": "সকাল",
+  "shift": "all",
+  "apply_mode": "split_all",
   "costs": [
-    {"name": "শ্রমিক মজুরি", "amount": "300.00"},
-    {"name": "পরিবহন",       "amount": "200.00"}
+    {"name": "শ্রমিক মজুরি", "amount": "500.00"}
   ]
 }
 ```
 
-> If there are 5 sales in that shift, each sale gets `(300 + 200) / 5 = 100.00` added to `additional_costs_total`.  
+> Example (`split_all`): if morning has 3 sales and evening has 2 sales (5 total), morning gets a `ShiftCost` of `300.00` (`100.00`/sale) and evening gets `200.00` (`100.00`/sale).  
 > You can call this endpoint multiple times — each call adds new costs on top of existing ones.
 
 Response `201 Created`:
 ```json
 {
   "date": "2026-12-10",
-  "shift": "সকাল",
+  "shift": "all",
+  "shifts": ["বিকাল", "সকাল"],
+  "apply_mode": "split_all",
   "sales_updated": 5,
   "costs_added": [
-    {"id": 1, "date": "2026-12-10", "shift": "সকাল", "name": "শ্রমিক মজুরি", "amount": "300.00", "created_by": 1, "created_at": "..."},
-    {"id": 2, "date": "2026-12-10", "shift": "সকাল", "name": "পরিবহন",       "amount": "200.00", "created_by": 1, "created_at": "..."}
+    {"id": 1, "date": "2026-12-10", "shift": "বিকাল", "name": "শ্রমিক মজুরি", "amount": "200.00", "created_by": 1, "created_at": "..."},
+    {"id": 2, "date": "2026-12-10", "shift": "সকাল", "name": "শ্রমিক মজুরি", "amount": "300.00", "created_by": 1, "created_at": "..."}
   ]
 }
 ```
 
-Error `404` if no sales found for that date + shift.
+Error `404` if no matching sales with named shifts found.
 
 ---
 
@@ -622,22 +686,84 @@ Response `200 OK`:
     "phone": "01711000000"
   },
   "date": "2026-06-01",
+  "shift": "all",
   "sales": [
     {
       "id": 1,
       "buyer_name": "করিম ব্রাদার্স",
       "product_name": "ইলিশ মাছ",
+      "shift": "সকাল",
       "quantity": "50.000",
       "price_per_kg": "500.00",
       "total": "25000.00",
       "commission": "1250.00",
-      "net_to_seller": "23750.00"
+      "additional_costs_total": "110.00",
+      "additional_costs": [
+        {
+          "source": "organization",
+          "id": 1,
+          "name": "বাজার ফি",
+          "cost_type": "flat",
+          "rate": "50.00",
+          "shift": null,
+          "date": null,
+          "batch_sales_count": null,
+          "total_cost_amount": null,
+          "per_sale_amount": "50.00",
+          "amount": "50.00"
+        },
+        {
+          "source": "shift",
+          "id": 5,
+          "name": "শ্রমিক মজুরি",
+          "cost_type": "shift",
+          "rate": null,
+          "shift": "সকাল",
+          "date": "2026-06-01",
+          "batch_sales_count": 5,
+          "total_cost_amount": "300.00",
+          "per_sale_amount": "60.00",
+          "amount": "60.00"
+        }
+      ],
+      "net_to_seller": "23640.00"
+    }
+  ],
+  "additional_costs": [
+    {
+      "source": "organization",
+      "id": 1,
+      "name": "বাজার ফি",
+      "cost_type": "flat",
+      "rate": "50.00",
+      "shift": null,
+      "date": null,
+      "batch_sales_count": null,
+      "total_cost_amount": null,
+      "per_sale_amount": "50.00",
+      "sales_count": 1,
+      "amount": "50.00"
+    },
+    {
+      "source": "shift",
+      "id": 5,
+      "name": "শ্রমিক মজুরি",
+      "cost_type": "shift",
+      "rate": null,
+      "shift": "সকাল",
+      "date": "2026-06-01",
+      "batch_sales_count": 5,
+      "total_cost_amount": "300.00",
+      "per_sale_amount": "60.00",
+      "sales_count": 1,
+      "amount": "60.00"
     }
   ],
   "totals": {
     "gross_total": "25000.00",
     "commission_total": "1250.00",
-    "net_total": "23750.00",
+    "additional_costs_total": "110.00",
+    "net_total": "23640.00",
     "total_quantity_kg": "50.000"
   }
 }
@@ -714,6 +840,22 @@ Response `201 Created`:
   "date": "2026-12-10",
   "shift": "সকাল",
   "file_url": "https://<host>/media/slips/2026/12/slip_1_2026-12-10_সকাল.pdf",
+  "additional_costs": [
+    {
+      "source": "organization",
+      "id": 1,
+      "name": "বাজার ফি",
+      "cost_type": "flat",
+      "rate": "50.00",
+      "shift": null,
+      "date": null,
+      "batch_sales_count": null,
+      "total_cost_amount": null,
+      "per_sale_amount": "50.00",
+      "sales_count": 1,
+      "amount": "50.00"
+    }
+  ],
   "created_by": 1,
   "created_at": "2026-12-10T14:00:00+06:00"
 }
@@ -768,6 +910,7 @@ A transaction is a financial ledger entry for a party. Sale entries are created 
 | `entry_type` | `sale` \| `payment` \| `adjustment` | Filter by entry type |
 | `date_from` | `YYYY-MM-DD` | Start of date range |
 | `date_to` | `YYYY-MM-DD` | End of date range |
+| `shift` | string | Filter sale transactions by exact shift name |
 | `page` | int | Page number |
 
 ### Transaction object
@@ -785,6 +928,7 @@ A transaction is a financial ledger entry for a party. Sale entries are created 
   "reference_note": "",
   "payment_method": "",
   "sale": 3,
+  "shift": "সকাল",
   "created_by": 1,
   "created_at": "2026-12-10T10:30:00+06:00",
   "running_balance": "23750.00"
