@@ -52,15 +52,17 @@ class PartyDetailSerializer(PartySerializer):
         if hasattr(obj, "_cached_shift_summary"):
             return obj._cached_shift_summary
         request = self.context.get("request")
+        date = None
         date_from = None
         date_to = None
         shift = None
         if request is not None:
+            date = request.query_params.get("date")
             date_from = request.query_params.get("date_from")
             date_to = request.query_params.get("date_to")
             shift = request.query_params.get("shift")
         summary = build_party_shift_summary(
-            obj, date_from=date_from, date_to=date_to, shift=shift
+            obj, date=date, date_from=date_from, date_to=date_to, shift=shift
         )
         obj._cached_shift_summary = summary
         return summary

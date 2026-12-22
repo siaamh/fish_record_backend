@@ -609,13 +609,15 @@ def build_additional_costs_breakdown(organization, sales):
     return slip_costs, per_sale
 
 
-def build_party_shift_summary(party, date_from=None, date_to=None, shift=None):
+def build_party_shift_summary(party, date=None, date_from=None, date_to=None, shift=None):
     """
     Aggregate non-cancelled sales for a party (seller or buyer) by shift and date.
     """
     qs = Sale.objects.filter(organization=party.organization, is_cancelled=False)
     qs = qs.filter(seller=party) if party.type == Party.Type.SELLER else qs.filter(buyer=party)
 
+    if date:
+        qs = qs.filter(sale_date=date)
     if date_from:
         qs = qs.filter(sale_date__gte=date_from)
     if date_to:

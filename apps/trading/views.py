@@ -64,6 +64,9 @@ class PartyViewSet(TenantQuerysetMixin, ModelViewSet):
             return PartyDetailSerializer
         return PartySerializer
 
+    _DB_ORDERINGS = {"name", "-name", "credit", "-credit", "debit", "-debit", "created_at", "-created_at"}
+    _SHIFT_ORDERINGS = {"total_shifts", "-total_shifts", "shift", "-shift"}
+
     def get_queryset(self):
         qs = super().get_queryset()
 
@@ -76,24 +79,47 @@ class PartyViewSet(TenantQuerysetMixin, ModelViewSet):
         if is_active is not None:
             qs = qs.filter(is_active=is_active.lower() == "true")
 
+        party_param = params.get("party")
+        if party_param:
+            try:
+                party_ids = [int(i.strip()) for i in party_param.split(",") if i.strip()]
+            except ValueError:
+                return qs.none()
+            if party_ids:
+                qs = qs.filter(pk__in=party_ids)
+
         shift = params.get("shift")
-        if shift:
+        date = params.get("date")
+        date_from = params.get("date_from")
+        date_to = params.get("date_to")
+        if shift or date or date_from or date_to:
             org = self.request.user.membership.organization
             sale_qs = Sale.objects.filter(
                 organization=org,
                 is_cancelled=False,
-                shift=shift,
             )
-            date_from = params.get("date_from")
-            date_to = params.get("date_to")
+            if shift:
+                sale_qs = sale_qs.filter(shift=shift)
+            if date:
+                sale_qs = sale_qs.filter(sale_date=date)
             if date_from:
                 sale_qs = sale_qs.filter(sale_date__gte=date_from)
             if date_to:
                 sale_qs = sale_qs.filter(sale_date__lte=date_to)
             qs = qs.filter(
-                (models.Q(type=Party.Type.SELLER) & models.Q(pk__in=sale_qs.values("seller_id")))
-                | (models.Q(type=Party.Type.BUYER) & models.Q(pk__in=sale_qs.values("buyer_id")))
+                (
+                    models.Q(type=Party.Type.SELLER)
+                    & models.Q(pk__in=sale_qs.filter(seller_id__isnull=False).values("seller_id"))
+                )
+                | (
+                    models.Q(type=Party.Type.BUYER)
+                    & models.Q(pk__in=sale_qs.filter(buyer_id__isnull=False).values("buyer_id"))
+                )
             )
+
+        ordering = params.get("ordering", "").strip()
+        if ordering in self._DB_ORDERINGS:
+            qs = qs.order_by(ordering, "name", "id")
 
         return qs
 
@@ -105,6 +131,7 @@ class PartyViewSet(TenantQuerysetMixin, ModelViewSet):
 
         org = request.user.membership.organization
         params = request.query_params
+        date = params.get("date")
         date_from = params.get("date_from")
         date_to = params.get("date_to")
         shift = params.get("shift")
@@ -116,6 +143,8 @@ class PartyViewSet(TenantQuerysetMixin, ModelViewSet):
             organization=org,
             is_cancelled=False,
         ).exclude(shift="")
+        if date:
+            base_qs = base_qs.filter(sale_date=date)
         if date_from:
             base_qs = base_qs.filter(sale_date__gte=date_from)
         if date_to:
@@ -152,8 +181,47 @@ class PartyViewSet(TenantQuerysetMixin, ModelViewSet):
 
         return parties
 
+    @staticmethod
+    def _sort_parties_by_shift(parties, ordering: str):
+        if ordering == "total_shifts":
+            return sorted(parties, key=lambda p: (p._total_shifts, p.name.lower(), p.pk))
+        if ordering == "-total_shifts":
+            return sorted(parties, key=lambda p: (-p._total_shifts, p.name.lower(), p.pk))
+
+        without_shift = sorted(
+            [p for p in parties if not p._shift_names],
+            key=lambda p: (p.name.lower(), p.pk),
+        )
+        if ordering == "shift":
+            with_shift = sorted(
+                [p for p in parties if p._shift_names],
+                key=lambda p: (p._shift_names[0].lower(), p.name.lower(), p.pk),
+            )
+            return with_shift + without_shift
+
+        # "-shift": reverse shift name while keeping parties with no shift last
+        with_shift = sorted(
+            [p for p in parties if p._shift_names],
+            key=lambda p: (p.name.lower(), p.pk),
+        )
+        with_shift.sort(key=lambda p: p._shift_names[0].lower(), reverse=True)
+        return with_shift + without_shift
+
     def list(self, request, *args, **kwargs):
         queryset = self.filter_queryset(self.get_queryset())
+        ordering = request.query_params.get("ordering", "").strip()
+
+        if ordering in self._SHIFT_ORDERINGS:
+            # Sort globally before pagination so every page is in true order
+            annotated = self._annotate_party_shifts(queryset, request)
+            sorted_parties = self._sort_parties_by_shift(annotated, ordering)
+            page = self.paginate_queryset(sorted_parties)
+            if page is not None:
+                serializer = self.get_serializer(page, many=True)
+                return self.get_paginated_response(serializer.data)
+            serializer = self.get_serializer(sorted_parties, many=True)
+            return Response(serializer.data)
+
         page = self.paginate_queryset(queryset)
         if page is not None:
             self._annotate_party_shifts(page, request)
@@ -163,6 +231,36 @@ class PartyViewSet(TenantQuerysetMixin, ModelViewSet):
         parties = self._annotate_party_shifts(queryset, request)
         serializer = self.get_serializer(parties, many=True)
         return Response(serializer.data)
+
+    @action(detail=False, methods=["get"], url_path="shifts")
+    def shifts(self, request):
+        """
+        GET /api/v1/parties/shifts/?date=&date_from=&date_to=&type=
+
+        Return distinct non-blank shift names for populating filter dropdowns.
+        """
+        org = request.user.membership.organization
+        params = request.query_params
+
+        qs = Sale.objects.filter(organization=org, is_cancelled=False).exclude(shift="")
+        party_type = params.get("type")
+        if party_type == Party.Type.SELLER:
+            qs = qs.filter(seller__isnull=False)
+        elif party_type == Party.Type.BUYER:
+            qs = qs.filter(buyer__isnull=False)
+
+        date = params.get("date")
+        date_from = params.get("date_from")
+        date_to = params.get("date_to")
+        if date:
+            qs = qs.filter(sale_date=date)
+        if date_from:
+            qs = qs.filter(sale_date__gte=date_from)
+        if date_to:
+            qs = qs.filter(sale_date__lte=date_to)
+
+        shift_names = sorted(qs.order_by("shift").values_list("shift", flat=True).distinct())
+        return Response({"shifts": shift_names})
 
     def get_permissions(self):
         if self.action in ("create", "partial_update"):
@@ -179,6 +277,7 @@ class PartyViewSet(TenantQuerysetMixin, ModelViewSet):
         party = self.get_object()
 
         entries: list[dict[str, Any]] = []
+        date = request.query_params.get("date")
         date_from = request.query_params.get("date_from")
         date_to = request.query_params.get("date_to")
         shift = request.query_params.get("shift")
@@ -194,6 +293,8 @@ class PartyViewSet(TenantQuerysetMixin, ModelViewSet):
         else:
             sales_qs = sales_qs.filter(buyer=party)
 
+        if date:
+            sales_qs = sales_qs.filter(sale_date=date)
         if date_from:
             sales_qs = sales_qs.filter(sale_date__gte=date_from)
         if date_to:
@@ -221,6 +322,8 @@ class PartyViewSet(TenantQuerysetMixin, ModelViewSet):
                 payments_qs = Payment.objects.filter(
                     organization=party.organization, party=party,
                 ).order_by("payment_date", "created_at")
+                if date:
+                    payments_qs = payments_qs.filter(payment_date=date)
                 if date_from:
                     payments_qs = payments_qs.filter(payment_date__gte=date_from)
                 if date_to:
@@ -287,6 +390,14 @@ class SaleViewSet(TenantQuerysetMixin, ModelViewSet):
         product = params.get("product")
         if product:
             qs = qs.filter(product_id=product)
+
+        party = params.get("party")
+        if party:
+            qs = qs.filter(models.Q(seller_id=party) | models.Q(buyer_id=party))
+
+        date = params.get("date")
+        if date:
+            qs = qs.filter(sale_date=date)
 
         date_from = params.get("date_from")
         if date_from:
@@ -965,6 +1076,10 @@ class TransactionViewSet(TenantQuerysetMixin, ModelViewSet):
         entry_type = params.get("entry_type")
         if entry_type:
             qs = qs.filter(entry_type=entry_type)
+
+        date = params.get("date")
+        if date:
+            qs = qs.filter(date=date)
 
         date_from = params.get("date_from")
         if date_from:

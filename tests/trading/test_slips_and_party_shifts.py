@@ -252,6 +252,62 @@ class TestPartyShiftsAndFilters:
         assert [p["id"] for p in pfiltered.json()["results"]] == [seller.pk]
         assert pfiltered.json()["results"][0]["total_shifts"] == 1
 
+        # Party list sorting by total_shifts and shift name
+        sort_desc = client.get("/api/v1/parties/", {"type": "seller", "ordering": "-total_shifts"})
+        assert sort_desc.status_code == 200
+        assert [p["id"] for p in sort_desc.json()["results"]] == [
+            seller.pk,
+            trading_ctx["other_seller"].pk,
+        ]
+
+        sort_asc = client.get("/api/v1/parties/", {"type": "seller", "ordering": "total_shifts"})
+        assert sort_asc.status_code == 200
+        assert [p["id"] for p in sort_asc.json()["results"]] == [
+            trading_ctx["other_seller"].pk,
+            seller.pk,
+        ]
+
+        sort_shift = client.get("/api/v1/parties/", {"type": "seller", "ordering": "shift"})
+        assert sort_shift.status_code == 200
+        assert [p["id"] for p in sort_shift.json()["results"]] == [
+            seller.pk,
+            trading_ctx["other_seller"].pk,
+        ]
+
+        sort_shift_desc = client.get("/api/v1/parties/", {"type": "seller", "ordering": "-shift"})
+        assert sort_shift_desc.status_code == 200
+        assert [p["id"] for p in sort_shift_desc.json()["results"]] == [
+            seller.pk,
+            trading_ctx["other_seller"].pk,
+        ]
+
+        # Party list combined filters: date + shift + party
+        date_only = client.get("/api/v1/parties/", {"type": "seller", "date": "2026-12-11"})
+        assert date_only.status_code == 200
+        assert [p["id"] for p in date_only.json()["results"]] == [seller.pk]
+        assert date_only.json()["results"][0]["total_shifts"] == 1
+
+        party_filter = client.get("/api/v1/parties/", {"party": str(seller.pk)})
+        assert party_filter.status_code == 200
+        assert [p["id"] for p in party_filter.json()["results"]] == [seller.pk]
+
+        bad_party = client.get("/api/v1/parties/", {"party": "abc"})
+        assert bad_party.status_code == 200
+        assert bad_party.json()["results"] == []
+
+        # Shift dropdown options endpoint
+        shifts_resp = client.get("/api/v1/parties/shifts/", {"type": "seller"})
+        assert shifts_resp.status_code == 200
+        assert shifts_resp.json()["shifts"] == ["evening", "morning"]
+
+        # Sales list supports party= (seller OR buyer) and date=
+        sales_party = client.get(
+            "/api/v1/sales/",
+            {"party": buyer.pk, "date": "2026-12-10", "shift": "evening"},
+        )
+        assert sales_party.status_code == 200
+        assert len(sales_party.json()["results"]) == 1
+
         # Party detail (seller)
         detail = client.get(f"/api/v1/parties/{seller.pk}/")
         assert detail.status_code == 200

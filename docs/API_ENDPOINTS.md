@@ -215,12 +215,28 @@ Parties are sellers or buyers scoped to the current organization.
 |-------|------|-------------|
 | `type` | `seller` \| `buyer` | Filter by party type |
 | `is_active` | `true` \| `false` | Filter active/inactive |
+| `party` | int (comma-separated) | Filter by one or more party IDs (e.g. `party=1` or `party=1,2`) |
 | `shift` | string | Filter parties with non-cancelled sales in this exact shift |
-| `date_from` | `YYYY-MM-DD` | Optional start date for `shift` filter and `total_shifts` count |
-| `date_to` | `YYYY-MM-DD` | Optional end date for `shift` filter and `total_shifts` count |
+| `date` | `YYYY-MM-DD` | Filter parties with non-cancelled sales on this exact date (also scopes `total_shifts` / `shifts`) |
+| `date_from` | `YYYY-MM-DD` | Optional start date for date/shift filter and `total_shifts` count |
+| `date_to` | `YYYY-MM-DD` | Optional end date for date/shift filter and `total_shifts` count |
+| `ordering` | string | Sort order: `total_shifts`, `-total_shifts`, `shift`, `-shift`, `name`, `-name`, `credit`, `-credit`, `debit`, `-debit`, `created_at`, `-created_at` |
 | `search` | string | Search by name or phone |
 | `page` | int | Page number |
 | `page_size` | int | Results per page (max 100) |
+
+### GET `/api/v1/parties/shifts/`
+
+Returns distinct non-blank shift names from non-cancelled sales to populate filter dropdowns.
+
+Optional query params: `date`, `date_from`, `date_to`, `type` (`seller` \| `buyer`).
+
+Response `200 OK`:
+```json
+{
+  "shifts": ["বিকাল", "সকাল"]
+}
+```
 
 ### Party object
 
@@ -258,7 +274,7 @@ Response `201 Created`: Party object
 
 Returns the party object plus a `shift_summary` showing how many shifts/batches of product were sold for this party (works for both sellers and buyers, excluding cancelled sales).
 
-**Optional query parameters:** `date_from`, `date_to`, `shift` — filter the `shift_summary` breakdown.
+**Optional query parameters:** `date`, `date_from`, `date_to`, `shift` — filter the `shift_summary` breakdown.
 
 ```json
 {
@@ -307,6 +323,7 @@ Returns all sales and payments for the party (seller or buyer).
 
 | Param | Type | Description |
 |-------|------|-------------|
+| `date` | `YYYY-MM-DD` | Exact date |
 | `date_from` | `YYYY-MM-DD` | Start of date range |
 | `date_to` | `YYYY-MM-DD` | End of date range |
 | `shift` | string | Filter sales by exact shift name |
@@ -432,6 +449,8 @@ Response `200 OK`: Config object
 | `seller` | int | Filter by seller party ID |
 | `buyer` | int | Filter by buyer party ID |
 | `product` | int | Filter by product ID |
+| `party` | int | Filter by seller OR buyer party ID |
+| `date` | `YYYY-MM-DD` | Filter by exact sale date |
 | `date_from` | `YYYY-MM-DD` | Start of sale date range |
 | `date_to` | `YYYY-MM-DD` | End of sale date range |
 | `shift` | string | Filter by exact shift name |
@@ -913,6 +932,7 @@ A transaction is a financial ledger entry for a party. Sale entries are created 
 | Param | Type | Description |
 |-------|------|-------------|
 | `entry_type` | `sale` \| `payment` \| `adjustment` | Filter by entry type |
+| `date` | `YYYY-MM-DD` | Filter by exact date |
 | `date_from` | `YYYY-MM-DD` | Start of date range |
 | `date_to` | `YYYY-MM-DD` | End of date range |
 | `shift` | string | Filter sale transactions by exact shift name |
