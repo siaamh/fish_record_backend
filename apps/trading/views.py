@@ -1,5 +1,6 @@
 """Trading views."""
 from decimal import Decimal
+from typing import Any
 
 from django.db import models
 from django.utils.translation import gettext_lazy as _
@@ -90,7 +91,7 @@ class PartyViewSet(TenantQuerysetMixin, ModelViewSet):
         """GET /api/v1/parties/{id}/ledger/"""
         party = self.get_object()
 
-        entries = []
+        entries: list[dict[str, Any]] = []
         date_from = request.query_params.get("date_from")
         date_to = request.query_params.get("date_to")
         shift = request.query_params.get("shift")
